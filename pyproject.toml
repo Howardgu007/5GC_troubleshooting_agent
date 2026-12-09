@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "free5gc-troubleshooting-agent"
+version = "0.1.0"
+description = "Evidence-backed diagnosis for a free5GC registration log"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp==2.3.0",
+    "httpx2>=2.10,<3",
+    "pydantic>=2.12,<3",
+]
+
+[tool.setuptools.packages.find]
+include = ["free5gc_agent*"]

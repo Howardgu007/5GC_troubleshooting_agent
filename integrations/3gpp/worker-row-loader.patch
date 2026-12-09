@@ -1,0 +1,65 @@
+--- a/5GC_Agent_3GPP_SpecSync_v0.1/spec_rag/worker.py
++++ b/5GC_Agent_3GPP_SpecSync_v0.1/spec_rag/worker.py
+@@ -53,7 +53,8 @@
+     return result
+ 
+ 
+-def approve_event(conn: sqlite3.Connection, root: Path, golden: Path, event_id: str, payload: str) -> dict:
++def approve_event(conn: sqlite3.Connection, root: Path, golden: Path, event_id: str, payload: str,
++                  *, load_rows=clause_rows) -> dict:
+     receipt = read_receipt(conn, event_id)
+     if receipt is not None:
+         return receipt
+@@ -64,7 +65,7 @@
+     approval = approved_version(conn, entry)
+     if approval is not None:
+         check_approval_hash(entry, approval, archive_hash)
+-    rows = clause_rows(root, entry, source)
++    rows = load_rows(root, entry, source)
+     suite = regression_suite(golden, entry)
+ 
+     with conn:
+@@ -107,7 +108,7 @@
+ 
+ 
+ def process_event(queue: sqlite3.Connection, conn: sqlite3.Connection, root: Path, golden: Path,
+-                  event_id: str, payload: str) -> dict:
++                  event_id: str, payload: str, *, load_rows=clause_rows) -> dict:
+     with queue:
+         cursor = queue.execute(
+             """UPDATE inbox SET attempts=attempts+1, last_attempt_at=?, state='pending'
+@@ -120,14 +121,14 @@
+         return {**result, "state": "indexed"}
+ 
+     try:
+-        result.update(approve_event(conn, root, golden, event_id, payload))
++        result.update(approve_event(conn, root, golden, event_id, payload, load_rows=load_rows))
+     except (SourcePending, FileNotFoundError) as exc:
+         state, error = "pending", str(exc)
+     except sqlite3.OperationalError as exc:
+         code = getattr(exc, "sqlite_errorcode", 0) & 0xff
+         busy = code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or "locked" in str(exc).lower()
+         state, error = ("pending" if busy else "blocked"), str(exc)
+-    except (OSError, ValueError, KeyError, IndexError, TypeError, AttributeError, BadZipFile, ParseError) as exc:
++    except (OSError, RuntimeError, ValueError, KeyError, IndexError, TypeError, AttributeError, BadZipFile, ParseError) as exc:
+         state, error = "blocked", str(exc)
+     else:
+         state, error = "indexed", None
+@@ -136,7 +137,7 @@
+     return {**result, "state": state, "error": error}
+ 
+ 
+-def run_worker(root: Path, golden: Path, retry_event: str | None = None) -> dict:
++def run_worker(root: Path, golden: Path, retry_event: str | None = None, *, load_rows=clause_rows) -> dict:
+     items = []
+     with closing(inbox(inbox_path(root))) as queue:
+         if retry_event is None:
+@@ -154,7 +155,7 @@
+             with closing(open_index(root)) as conn:
+                 for event_id, payload in events:
+                     try:
+-                        item = process_event(queue, conn, root, golden, event_id, payload)
++                        item = process_event(queue, conn, root, golden, event_id, payload, load_rows=load_rows)
+                     except sqlite3.Error as exc:
+                         item = {"event_id": event_id, "state": "pending", "error": str(exc)}
+                     items.append(item)
