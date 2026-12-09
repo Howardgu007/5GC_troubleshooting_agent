@@ -59,6 +59,31 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(3, len(events))
         self.assertEqual("authentication_failure_observed", assessment.outcome)
 
+    def test_structured_ids_keep_another_ues_completion_out_of_the_attempt(self):
+        prefix = "[INFO][AMF][Gmm][amf_ue_ngap_id:RU:1,AU:"
+        own = prefix + "11(3GPP)][supi:SUPI:] "
+        other = prefix + "12(3GPP)][supi:REDACTED] "
+        trace = (
+            f"{own}Handle Registration Request\n"
+            f"{own}Send Authentication Request\n"
+            f"{other}Handle Registration Complete\n"
+        )
+        accept = f"{own}Send Registration Accept\n"
+        cases = (
+            ("", "registration_outcome_unknown", [1, 2], 1),
+            (accept, "registration_accept_sent", [1, 2, 4], 4),
+            (accept + f"{own}Handle Registration Complete\n", "registration_complete_observed", [1, 2, 4, 5], 5),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            for terminal_event, outcome, lines, observed_at in cases:
+                with self.subTest(outcome=outcome):
+                    log.write_text(trace + terminal_event, encoding="utf-8")
+                    events, assessment = read_registration(log)
+                    self.assertEqual(lines, [event.line for event in events])
+                    self.assertEqual(outcome, assessment.outcome)
+                    self.assertEqual(observed_at, assessment.observed_at)
+
     def test_rejects_unscoped_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "amf.log"
@@ -72,6 +97,7 @@ class RegistrationTests(unittest.TestCase):
 class MVPTests(unittest.IsolatedAsyncioTestCase):
     async def run_pipeline(
         self, spec_result=None, *, spec_error=None, summary_lines=None, model_status=200, show_progress=False,
+        log_path=FIXTURE,
     ):
         server = MCPServer("3GPP test endpoint")
         requested = []
@@ -103,14 +129,14 @@ class MVPTests(unittest.IsolatedAsyncioTestCase):
             return httpx2.Response(200, json={"done": True, "message": {"content": json.dumps(summary)}})
 
         app = server.streamable_http_app(stateless_http=True, json_response=True)
-        observations, assessment = read_registration(FIXTURE)
+        observations, assessment = read_registration(log_path)
         async with (
             app.router.lifespan_context(app),
             httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as mcp_http,
             httpx2.AsyncClient(transport=httpx2.MockTransport(mock_ollama)) as ollama_http,
         ):
             report = await investigate(
-                FIXTURE.name, observations, assessment, "17.15.0",
+                log_path.name, observations, assessment, "17.15.0",
                 SpecMcpClient(mcp_http, MCP_URL), OllamaClient(ollama_http, OLLAMA_URL, MODEL),
                 show_progress=show_progress,
             )
@@ -139,8 +165,21 @@ class MVPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["/api/tags", "/api/chat"], calls)
         self.assertEqual("complete", report["status"])
         self.assertEqual("authentication_failure_observed", report["assessment"]["outcome"])
+        self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+        self.assertIn("5GMM", report["evidence_gap"]["next_evidence"])
         self.assertEqual(DOCX_SHA256, report["normative_evidence"][0]["document_sha256"])
         self.assertEqual([1, 3], report["explanation"]["observation_lines"])
+
+    async def test_withholding_failure_event_leaves_the_outcome_unknown(self):
+        lines = FIXTURE.read_text(encoding="utf-8").splitlines(keepends=True)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            log.write_text("".join(lines[:2]), encoding="utf-8")
+            report, _ = await self.run_pipeline(model_status=503, log_path=log)
+        self.assertEqual("registration_outcome_unknown", report["assessment"]["outcome"])
+        self.assertEqual([1, 2], [item["line"] for item in report["observations"]])
+        self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+        self.assertIn("same AMF UE", report["evidence_gap"]["next_evidence"])
 
     async def test_empty_and_out_of_scope_evidence_skip_llm(self):
         empty = dict(result_for(), hits=[])

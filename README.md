@@ -82,10 +82,16 @@ Requirements: Python 3.12+, a running 3GPP spec service MCP, and Ollama (`qwen3.
 python -m free5gc_agent --log examples/amf-registration-auth-failure.log --model qwen3.5:9b
 ```
 
+For a replay, pass a log slice from one AMF process with one registration request.
+The parser correlates events by the AMF UE NGAP ID in both the legacy numeric tag
+and the structured `RU:…,AU:…(3GPP)` tag. The report includes an `evidence_gap`
+with the next evidence to collect when authentication fails, registration
+acceptance is unconfirmed, or the registration outcome is unknown.
+
 ## Limitations
 
-- Currently demonstrated with a synthetic AMF authentication-failure log; real free5GC +
-  UERANSIM end-to-end runs are the next step.
+- Verified with a synthetic sample and replays of published free5GC logs.
+  Fresh free5GC and UERANSIM lab captures are a separate acceptance step.
 - Single-machine local deployment — not a multi-tenant/production service.
 
 ## License

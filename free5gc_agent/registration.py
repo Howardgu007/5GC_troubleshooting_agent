@@ -11,7 +11,10 @@ GMM_LINE = re.compile(
     r"(?P<tags>(?:\[[^\]\r\n]*\])*)\s+(?P<message>.+)$",
     re.IGNORECASE,
 )
-UE_ID = re.compile(r"\[AMF_UE_NGAP_ID:\s*([0-9]+)\]")
+UE_ID = re.compile(
+    r"\[AMF_UE_NGAP_ID:\s*(?:([0-9]+)|RU:[0-9]+,AU:([0-9]+)\([^()\[\]]+\))\]",
+    re.IGNORECASE,
+)
 EVENTS = {
     "handle registration request": "registration_request",
     "send authentication request": "authentication_request_sent",
@@ -49,7 +52,8 @@ def read_registration(log_path: Path) -> tuple[list[Observation], RegistrationAs
         event = EVENTS.get(match["message"].strip().casefold())
         if event:
             ue = UE_ID.search(match["tags"])
-            trace.append((ue[1] if ue else None, Observation(line_number, event)))
+            amf_ue_id = (ue[1] or ue[2]) if ue else None
+            trace.append((amf_ue_id, Observation(line_number, event)))
 
     requests = [entry for entry in trace if entry[1].event == "registration_request"]
     if len(requests) != 1:

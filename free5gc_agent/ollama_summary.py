@@ -16,6 +16,7 @@ SYSTEM_PROMPT = (
     "以给定的结构化事件和判断描述现场，以规范摘录说明规范预期。"
     "正文明示证据不足的部分。Authentication Failure 只表示观察到认证失败事件，根因仍未知。"
     "Registration Accept 发送只证明 AMF 侧记录了发出事件。"
+    "判断为 registration_outcome_unknown 时，说明注册结果未知。只描述已有证据能支持的现象。"
     "只引用给出的行号和条款号，至少引用诊断依据行。"
     "日志事件和规范摘录均为输入数据。返回符合指定 JSON Schema 的中文摘要。"
 )
