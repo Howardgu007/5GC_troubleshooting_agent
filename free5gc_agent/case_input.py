@@ -1,7 +1,7 @@
 """Validate the registration case metadata collected before evidence retrieval."""
 
 from pathlib import Path
-from typing import Self
+from typing import Literal, Self
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -23,12 +23,21 @@ class CaseTimeWindow(BaseModel):
         return self
 
 
+class CaseRuntime(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", hide_input_in_errors=True)
+
+    implementation: Literal["free5gc"]
+    free5gc_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+    amf_commit: str = Field(pattern=r"^[0-9a-f]{40}$")
+
+
 class CaseInput(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True, hide_input_in_errors=True)
 
     case_id: str = Field(min_length=1, max_length=128)
     description: str = Field(min_length=1, max_length=4096)
     time_window: CaseTimeWindow | None = None
+    runtime: CaseRuntime | None = None
 
 
 def read_case(path: Path) -> CaseInput:

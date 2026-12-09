@@ -2,7 +2,8 @@
 
 A 5G core-network troubleshooting agent for **UE registration cases**. It takes a case
 description with an optional AMF log, retrieves a pinned **3GPP** clause through **MCP**,
-and reports observed events, normative evidence, and the next evidence to collect.
+and reports observed events, normative evidence, optional commit-pinned AMF code
+references, and the next evidence to collect.
 
 ## Architecture
 
@@ -17,6 +18,8 @@ flowchart TD
     C --> F["Optional Ollama citation selection"]
     S --> F
     F --> E
+    C --> G["Optional pinned AMF source verification"]
+    G --> E
 ```
 
 The 3GPP spec service is a separate repository
@@ -34,7 +37,9 @@ and is consumed here only through its **MCP** interface.
    cause includes the cause line and the matching Authentication Failure line.
 2. **Retrieves** TS 23.502 §4.2.2.2.2 (General Registration) from MCP, checks the
    response version, and records the archive URL and document SHA-256.
-3. **Reports** the evidence gap. A case description alone yields no observed events.
+3. **Verifies** the AMF source reference for a synchronization failure when the case
+   specifies both runtime commits and the Git objects are available.
+4. **Reports** the evidence gap. A case description alone yields no observed events.
    If enabled, Ollama selects citations for a summary rendered from the program's assessment.
 
 Selected fields from the synthetic synchronization-failure case:
@@ -107,6 +112,37 @@ partial reports. The local case regression uses a stub for the spec lookup.
 python -m unittest discover -s tests -p test_case_intake.py -v
 ```
 
+### Add commit-pinned AMF source evidence
+
+Install Git and prepare the two exact repository objects used by the synthetic case.
+The root free5GC commit is v4.3.0, and its `NFs/amf` gitlink selects the AMF commit.
+
+```bash
+mkdir -p local_db/code-demo
+git init --bare local_db/code-demo/free5gc.git
+git -C local_db/code-demo/free5gc.git fetch --depth=1 --no-tags \
+  https://github.com/free5gc/free5gc.git ab1280ed772ad1900a0c6c00ac4f7852eb9d491d
+git init --bare local_db/code-demo/amf.git
+git -C local_db/code-demo/amf.git fetch --depth=1 --no-tags \
+  https://github.com/free5gc/amf.git 9fc0ac3f7f178136266896ab41c2b5206af19943
+
+python -m free5gc_agent --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
+```
+
+The case's optional `runtime` object contains `implementation`, `free5gc_commit`,
+and `amf_commit`. Use the commits for the case's running build when integrating
+real logs. The current source lookup covers the AMF synchronization-failure branch.
+`implementation_evidence` records the repository, AMF commit, path, source line,
+excerpt, branch, and associated log line. The implementation reference explains the
+observed branch. Root-cause assessment still depends on evidence from the actual attempt.
+See `code.status` for missing inputs, mismatched versions or Git read failures.
+
+```bash
+python -m unittest discover -s tests -p test_code_evidence.py -v
+```
+
 ### Run an AMF log directly
 
 ```bash
@@ -125,8 +161,9 @@ acceptance is unconfirmed, or the registration outcome is unknown.
 The CLI is verified with synthetic cases, public free5GC log replays, and a local
 MCP backed by a pinned TS 23.502 catalog. The case replays use the structured report
 without Ollama. Legacy summary regression uses a local Ollama response stub.
-Fresh free5GC and UERANSIM captures, commit-pinned source evidence, and Jira/Confluence
-retrieval are separate acceptance steps.
+Commit-pinned source evidence is exercised with the synthetic AMF synchronization
+failure. Fresh free5GC and UERANSIM captures and Jira/Confluence retrieval are
+separate acceptance steps.
 
 ## License
 

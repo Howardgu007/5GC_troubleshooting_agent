@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 import httpx2
 
 from .case_input import LOG_ORIGINS, CaseInput, read_case
+from .code_evidence import lookup_amf_source
 from .ollama_summary import OllamaClient
 from .registration import Observation, RegistrationAssessment, RegistrationTrace, load_registration_trace
 from .spec_mcp import VERSION_PATTERN, SpecMcpClient
@@ -77,6 +78,12 @@ async def run(args: argparse.Namespace, case: CaseInput | None, trace: Registrat
         report["log_source"] = {
             "file": args.log.name, "sha256": trace.sha256, "origin": args.log_origin or "user_supplied",
         } if trace is not None else None
+        if args.free5gc_repo is not None:
+            source = lookup_amf_source(
+                args.free5gc_repo, args.amf_repo, case.runtime, trace.assessment if trace else None,
+            )
+            report["code"] = {"status": source.status, "error": source.error}
+            report["implementation_evidence"] = [asdict(source.evidence)] if source.evidence else []
     return report
 
 
@@ -97,6 +104,8 @@ def main() -> int:
     parser.add_argument("--case", type=Path, help="Registration case JSON with an optional AMF log attachment.")
     parser.add_argument("--log", type=Path, help="Single-attempt AMF registration log slice.")
     parser.add_argument("--log-origin", choices=LOG_ORIGINS, help="Declared origin of a case log attachment.")
+    parser.add_argument("--free5gc-repo", type=Path, help="Local free5GC Git repository for the case's runtime pin.")
+    parser.add_argument("--amf-repo", type=Path, help="Local free5GC AMF Git repository for source evidence.")
     parser.add_argument("--version", default="17.15.0", help="Pinned TS 23.502 version.")
     parser.add_argument("--mcp-url", type=endpoint, default="http://127.0.0.1:8765/mcp")
     parser.add_argument("--ollama-url", type=endpoint, default="http://127.0.0.1:11434")
@@ -106,6 +115,9 @@ def main() -> int:
         parser.error("Provide --case or --log.")
     if args.log_origin and (args.case is None or args.log is None):
         parser.error("--log-origin requires both --case and --log.")
+    if args.free5gc_repo is not None or args.amf_repo is not None:
+        if args.case is None or args.free5gc_repo is None or args.amf_repo is None:
+            parser.error("Source evidence requires --case, --free5gc-repo and --amf-repo together.")
     if args.case is None and args.model is None:
         args.model = os.environ.get("OLLAMA_MODEL")
     if args.model is not None:

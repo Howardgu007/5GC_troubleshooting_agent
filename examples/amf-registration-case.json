@@ -4,5 +4,10 @@
   "time_window": {
     "start": "2026-12-08T01:30:00Z",
     "end": "2026-12-08T01:31:00Z"
+  },
+  "runtime": {
+    "implementation": "free5gc",
+    "free5gc_commit": "ab1280ed772ad1900a0c6c00ac4f7852eb9d491d",
+    "amf_commit": "9fc0ac3f7f178136266896ab41c2b5206af19943"
   }
 }
