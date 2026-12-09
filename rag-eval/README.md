@@ -1,0 +1,108 @@
+# 3GPP RAG 检索评测（rag-eval）
+
+> 本目录是「free5GC × 3GPP 排障 Agent」中 RAG 检索子系统的本地评测工具与结论。
+> 结论可复现、口径明确，供简历引用与面试佐证。
+
+**一句话结论**：在自建 50 题（46 道有答案、覆盖 6 份规范）评测集上，混合检索（BM25 + 稠密向量 + RRF）**Recall@5 = 81.16%、MRR@5 = 0.7152**，生产 FTS5 基线为 49.64%，提升 +31.5pp（≈1.64x），版本泄漏为 0。
+
+---
+
+## 一、语料
+
+14 份 Release-17 规范（AMF/5GC 控制面子集），SQLite 6,043 条款、Milvus 6,897 向量片段。
+
+| 规范 | 版本 | 条款 | 向量片段 |
+| --- | --- | ---: | ---: |
+| 23.501 | 17.15.0 | 679 | 985 |
+| 23.502 | 17.15.0 | 859 | 297* |
+| 23.503 | 17.11.0 | 128 | 237 |
+| 24.501 | 17.18.1 | 960 | 1,406 |
+| 29.500 | 17.16.0 | 181 | 251 |
+| 29.502 | 17.14.0 | 265 | 406 |
+| 29.503 | 17.22.0 | 778 | 862 |
+| 29.507 | 17.11.0 | 67 | 83 |
+| 29.509 | 17.12.0 | 130 | 143 |
+| 29.510 | 17.16.0 | 300 | 413 |
+| 29.518 | 17.18.0 | 500 | 611 |
+| 29.531 | 17.12.0 | 104 | 122 |
+| 33.501 | 17.16.0 | 329 | 258 |
+| 38.413 | 17.15.0 | 763 | 823 |
+| **合计** | — | **6,043** | **6,897** |
+
+\* 23.502 的向量是 AMF 过滤子集（`amf-v1`），其余为 `amf-text-v1` 全文本。
+
+## 二、评测集（qrels）
+
+- 文件：`3gpp-rag-qrels-v0.1.json`，50 题。
+- 46 道有答案 + 4 道无答案（范围外）。
+- 类型：`exact_clause`(3) / `term`(27) / `paraphrase_zh`(10) / `cross_ref`(6) / `no_answer`(4)。
+- 70 条 gold 条款，其中 60 条落在目标规范内（本轮计分）、12 条异规范（跨规范检索，另测）。
+- 有答案题覆盖 6 份规范：23.501/23.502/23.503/24.501/33.501/38.413。
+- 相关性 4 档（0–3），Recall/MRR/nDCG 以 ≥2 计相关；评分用复合键 `(spec_id, version, clause)`，错版错规范零得分并计泄漏。
+
+## 三、复现命令
+
+```powershell
+# 词法基线 + 混合检索（Qwen dense 默认）
+python design_res\rag-eval\eval_retrieval.py --top-k 5
+
+# BGE-M3 dense 对照
+python design_res\rag-eval\eval_retrieval.py --model bge-m3:latest --receipt-name bge-m3-receipt.json --top-k 5
+
+# sparse 对照（先构建 sparse 索引）
+python design_res\rag-eval\build_bge_m3_sparse.py
+python design_res\rag-eval\eval_sparse.py --top-k 5
+
+# 逐题 Top-5 + 状态落盘（可审计）
+python design_res\rag-eval\eval_retrieval.py --top-k 5 --out perquery.jsonl
+```
+
+词法路默认走生产 `spec_rag.index.query_clauses`（`--lexical prod`），可用 `--lexical simple` 切换本地简化实现。
+
+## 四、最终结果（Recall@5 / MRR@5 / nDCG@5）
+
+| 模式 | Recall@5 | MRR@5 | nDCG@5 |
+| --- | ---: | ---: | ---: |
+| FTS5（生产 query_clauses） | 0.4964 | 0.4529 | 0.4542 |
+| Qwen dense | 0.6630 | 0.5714 | 0.5660 |
+| BGE-M3 dense | 0.7029 | 0.5659 | 0.5899 |
+| BGE-M3 sparse | 0.7065 | 0.5391 | 0.5631 |
+| dense + sparse | 0.7609 | 0.5975 | 0.6292 |
+| **dense + FTS5（Qwen 与 BGE 相同）** | **0.8116** | **0.7152** | **0.7148** |
+
+**分类型 Recall@5（词法 / dense / dense+sparse / dense+FTS5）：**
+
+| 类型 | FTS5 | dense | dense+sparse | dense+FTS5 |
+| --- | ---: | ---: | ---: | ---: |
+| exact_clause | 1.0000 | 0.0000 | 0.3333 | **1.0000** |
+| term | 0.5494 | 0.8333 | 0.8333 | **0.9074** |
+| paraphrase_zh | 0.0000 | 0.6833 | 0.6500 | **0.6833** |
+| cross_ref | 0.0000 | 0.5000 | **0.8333** | 0.5000 |
+
+## 五、关键结论
+
+1. **混合检索（dense + BM25）是默认最优**：Recall@5 0.81，比 FTS5 单路高 +31.5pp，比 dense 单路高 +10.9pp。
+2. **换 dense 模型不是关键变量**：Qwen 与 BGE-M3 dense 的混合 Recall 都停在 0.81；BGE 在英文术语更强（0.73→0.83），Qwen 在跨引用与 MRR 更强。检索架构（哪条路做词法）比 embedding 模型影响更大。
+3. **BGE-M3 原生 sparse 是更强的词法路**（0.71 vs FTS5 0.50，中文改写从 0→0.5、跨引用从 0→0.67），但 `dense+sparse`(0.76) 仍不如 `dense+FTS5`(0.81)——因为 dense 与 sparse 出自同一模型、信号相关，融合吃不到多样性红利；FTS5 的精确条款号/标题加权才是更互补的第三路。
+4. **精确条款号该走结构化查询，不走融合**：剔除 3 道精确查号题后，dense+FTS5 与 dense+sparse 仅差 0.78pp（79.85% vs 79.07%）。生产 MCP 已按条款号做精确匹配，融合策略应只看自然语言查询。
+
+## 六、已知边界（诚实口径）
+
+- 评测集为**自建、单人标注**，尚未做双标一致性（Cohen's κ）；属本地探索性结果。
+- 有答案题覆盖 **6/14 份规范**；`cross_ref` 的 12 条异规范 gold 本轮未计分（跨规范检索另测）。
+- `no_answer` 题当前指向**未入库规范**，属空范围检查；近邻干扰（已入库但无答案）待补。
+- 23.502 向量为 AMF 过滤子集，向量单路对 23.502 非 AMF 条款无覆盖（宏观覆盖上限 41/46）。
+- 全部为单机本地验证，非多用户/生产环境。
+
+## 七、文件清单
+
+| 文件 | 作用 |
+| --- | --- |
+| `3gpp-rag-qrels-v0.1.json` | 评测集（50 题 / 70 gold） |
+| `3gpp-rag-qrels-template-v0.1.md` | 出题清单模板 |
+| `eval_retrieval.py` | 主评测（词法/向量/混合 + 绑定校验 + 逐题状态） |
+| `eval_sparse.py` | sparse 五路对照评测 |
+| `build_bge_m3_index.py` | BGE-M3 dense 索引构建（独立集合） |
+| `build_bge_m3_sparse.py` | BGE-M3 sparse 索引构建（FlagEmbedding） |
+| `5gca-rag-project-assessment-and-dod-2026-12-09.md` | 项目评估与完成定义 |
+| `5gca-rag-eval-review-2026-12-09.md` | 外部评审意见与 P0/P1 发现 |
