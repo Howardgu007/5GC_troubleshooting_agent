@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "description": "Frozen smoke queries for the bundled case corpus. Relevant IDs designate retrieval targets. Applicable IDs designate a match on known current context.",
+  "queries": [
+    {
+      "id": "P01",
+      "group": "paraphrase",
+      "text": "注册停在身份核验，核心生成给终端的认证材料时报错。",
+      "relevant": [
+        "F01"
+      ]
+    },
+    {
+      "id": "P02",
+      "group": "paraphrase",
+      "text": "单个模拟终端能入网，一批启动时排第二的那一个进不了核心网。",
+      "relevant": [
+        "F02"
+      ]
+    },
+    {
+      "id": "P03",
+      "group": "paraphrase",
+      "text": "用户换了切片号，界面上还看得到套餐，但发起数据连接时查不到对应订阅。",
+      "relevant": [
+        "F03"
+      ]
+    },
+    {
+      "id": "P04",
+      "group": "paraphrase",
+      "text": "用户面改成两级后，设备可以入网，但中间转接的那段没配好，数据连接就起不来。",
+      "relevant": [
+        "F04"
+      ]
+    },
+    {
+      "id": "P05",
+      "group": "paraphrase",
+      "text": "模拟终端能拿到地址，虚拟接口也就绪，公网地址却一直没有回应。",
+      "relevant": [
+        "F05"
+      ]
+    },
+    {
+      "id": "P06",
+      "group": "paraphrase",
+      "text": "手机已登记成功，随后不断向核心网重复上报位置更新。",
+      "relevant": [
+        "F06"
+      ]
+    },
+    {
+      "id": "P07",
+      "group": "paraphrase",
+      "text": "核心网关机再开后，原本好用的卡在身份验证上卡住，两边计数没对齐。",
+      "relevant": [
+        "F07"
+      ]
+    },
+    {
+      "id": "P08",
+      "group": "paraphrase",
+      "text": "模拟器能建数据连接，商用手机那边刚分配地址会话就被拆，接入节点抱怨服务质量设置。",
+      "relevant": [
+        "F08"
+      ]
+    },
+    {
+      "id": "A01",
+      "group": "anchor",
+      "text": "ULCL 串联两个 UPF 的 N9 接口导致 PDU Session 建立异常。",
+      "relevant": [
+        "F04"
+      ]
+    },
+    {
+      "id": "A02",
+      "group": "anchor",
+      "text": "无线局域网 802.1X 的 EAP-AKA challenge 返回 invalid AT_MAC。",
+      "relevant": [
+        "F09"
+      ]
+    },
+    {
+      "id": "A03",
+      "group": "anchor",
+      "text": "uesimtun0 能发送 ping，检查 UPF NAT 与公网返回路径。",
+      "relevant": [
+        "F05"
+      ]
+    },
+    {
+      "id": "A04",
+      "group": "anchor",
+      "text": "两台 UERANSIM 实例同时启动，其中第二台返回 ILLEGAL_UE。",
+      "relevant": [
+        "F02"
+      ]
+    },
+    {
+      "id": "S01",
+      "group": "observed",
+      "text": "这次用户在注册的身份核验步骤被拒，现场日志已附。",
+      "software_version": "v4.3.0",
+      "attach_sync_log": true,
+      "relevant": [
+        "F01",
+        "F07"
+      ]
+    },
+    {
+      "id": "S02",
+      "group": "observed",
+      "text": "旧环境附上同一次鉴权失败日志，想找相同版本的观测。",
+      "software_version": "v3.0.6",
+      "attach_sync_log": true,
+      "relevant": [
+        "F01",
+        "F07"
+      ],
+      "applicable": [
+        "F01"
+      ]
+    },
+    {
+      "id": "S03",
+      "group": "observed",
+      "text": "工单提到 Wi-Fi EAP-AKA、invalid AT_MAC 和 N9，需用附上的 AMF 现场日志确定排查阶段。",
+      "software_version": "v4.3.0",
+      "attach_sync_log": true,
+      "relevant": [
+        "F01",
+        "F07"
+      ]
+    },
+    {
+      "id": "N01",
+      "group": "unanswerable",
+      "text": "Open5GS 的 WebUI 容器启动后访问宿主端口收到 connection refused。",
+      "relevant": []
+    },
+    {
+      "id": "N02",
+      "group": "unanswerable",
+      "text": "网卡链路训练失败，SR-IOV VF 的 25G 端口降速。",
+      "relevant": []
+    },
+    {
+      "id": "N03",
+      "group": "unanswerable",
+      "text": "PCF 服务收到 NFStatusNotify 后发生 ECONNRESET。",
+      "relevant": []
+    }
+  ]
+}

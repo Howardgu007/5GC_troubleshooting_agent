@@ -1,7 +1,23 @@
 # 3GPP RAG 检索评测（rag-eval）
 
-> 本目录是「free5GC × 3GPP 排障 Agent」中 RAG 检索子系统的本地评测工具与结论。
+> 本目录提供「free5GC × 3GPP 排障 Agent」的条款检索、历史案例检索和四域回放评测。
 > 结论可复现、口径明确，供简历引用与面试佐证。
+
+## 历史案例检索与四域回放
+
+在仓库根目录运行。Python 包、固定版本的 MCP 目录和本地 Git 对象按 [Agent README](../README.md) 准备。
+
+```bash
+python rag-eval/eval_history_cases.py
+python rag-eval/replay_four_domains.py \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
+```
+
+- [冻结的历史查询与标注](history-case-qrels-v1.json)对应仓库里 13 张公开案例卡。分别统计有相关案例时的 Hit@3、宏平均 Recall@3，在库内没有相关案例时返回候选的次数，以及适用判断高于或低于预期的次数。只测现有 BM25，样本涵盖术语、自然改写、已观测鉴权事件和无相关案例。
+- 四域回放包含全证据对照、移除 cause 行、AMF 提交冲突、3GPP 版本未索引、历史库不可用。验证真正的版本错误及独立证据保留。运行时提供 TS 23.502 V17.15.0，V17.99.0 用作未索引对照。
+- 两条命令都可用 `--out path.json` 保存逐条结果。这些口径与下方 3GPP 条款检索评测分别记录。
+
+## 3GPP 条款检索概览
 
 **一句话结论**：在自建 50 题（46 道有答案、覆盖 6 份规范）评测集上，混合检索（BM25 + 稠密向量 + RRF）**Recall@5 = 81.16%、MRR@5 = 0.7152**，生产 FTS5 基线为 49.64%，提升 +31.5pp（≈1.64x），版本泄漏为 0。
 
