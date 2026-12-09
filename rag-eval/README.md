@@ -13,9 +13,32 @@ python rag-eval/replay_four_domains.py \
   --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
 ```
 
-- [冻结的历史查询与标注](history-case-qrels-v1.json)对应仓库里 13 张公开案例卡。分别统计有相关案例时的 Hit@3、宏平均 Recall@3，在库内没有相关案例时返回候选的次数，以及适用判断高于或低于预期的次数。只测现有 BM25，样本涵盖术语、自然改写、已观测鉴权事件和无相关案例。
+- [冻结的历史查询与标注](history-case-qrels-v1.json)对应仓库里 13 张公开案例卡。分别统计有相关案例时的 Hit@3、宏平均 Recall@3，在库内没有相关案例时返回候选的次数，以及适用判断高于或低于预期的次数。离线入口测 Agent 当前使用的 BM25，样本涵盖术语、自然改写、已观测鉴权事件和无相关案例。
 - 四域回放包含全证据对照、移除 cause 行、AMF 提交冲突、3GPP 版本未索引、历史库不可用。验证真正的版本错误及独立证据保留。运行时提供 TS 23.502 V17.15.0，V17.99.0 用作未索引对照。
 - 两条命令都可用 `--out path.json` 保存逐条结果。这些口径与下方 3GPP 条款检索评测分别记录。
+
+### 历史案例向量对照
+
+启动本地 Ollama 并确认已安装 `qwen3-embedding:0.6b` 与 `bge-m3:latest`。从仓库根目录运行，`--model` 可指定单个已安装模型。
+
+```bash
+python rag-eval/compare_history_retrieval.py --out history-retrieval.json
+python -m unittest discover -s rag-eval -p test_compare_history_retrieval.py -v
+```
+
+沿用同一份 13 张卡、18 道题及现场日志衍生的查询上下文。两路以标题、观测和术语锚点检索，在排名前过滤实现和已观测的鉴权阶段。向量使用原文和余弦相似度。混合将各路前 3 名等权融合，RRF 常数为 60。各路结果共用版本、鉴权协议和 NAS cause 的适用判断。结果 JSON 记录模型摘要、向量维度、输入 SHA-256 和逐题候选。
+
+下表是一次本地运行的参考结果。中文改写组共 8 题，整体召回按 15 道有相关案例的查询取宏平均。
+
+| 检索方法 | Hit@3 | Recall@3 | 中文改写 Hit@3 | 未命中的有相关案例查询 |
+| --- | ---: | ---: | ---: | --- |
+| SQLite BM25 | 13/15 | 86.67% | 6/8 | P04、P07 |
+| Qwen3 0.6B 向量 | 14/15 | 93.33% | 7/8 | P08 |
+| BM25 + Qwen3 0.6B RRF | 14/15 | 93.33% | 7/8 | P04 |
+| BGE-M3 向量 | 14/15 | 93.33% | 7/8 | P04 |
+| BM25 + BGE-M3 RRF | 14/15 | 93.33% | 7/8 | P04 |
+
+五种配置的适用判断均与标注一致。三道无相关案例的查询在各配置下都返回了仅供参考的候选，因此这组结果只覆盖候选召回及适用判断。Qwen 向量召回 P04 后，等权 RRF 将它推到前三之外。Agent 继续使用 SQLite BM25，向量对照通过独立脚本运行。
 
 ## 3GPP 条款检索概览
 

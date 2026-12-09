@@ -215,6 +215,10 @@ The historical evaluation scores recall and applicability separately. The replay
 complete four-domain report and then withdraws an individual cause, code version, spec version,
 or history source. See [evaluation details](rag-eval/README.md#历史案例检索与四域回放).
 
+The optional [historical retrieval comparison](rag-eval/README.md#历史案例向量对照) uses local
+Ollama to measure dense retrieval and RRF against the same frozen BM25 baseline. The
+Agent CLI uses SQLite BM25 for historical cases.
+
 ## License
 
 [MIT](LICENSE)

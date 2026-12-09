@@ -6,7 +6,7 @@ import json
 import sqlite3
 from pathlib import Path
 
-from free5gc_agent.case_history import lookup_history
+from free5gc_agent.case_history import RESULT_LIMIT, lookup_history
 from free5gc_agent.case_input import CaseInput
 from free5gc_agent.registration import read_registration
 
@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CORPUS = ROOT / "examples/public-fault-cases.jsonl"
 SYNC_LOG = ROOT / "examples/amf-registration-sync-failure.log"
 QRELS = Path(__file__).with_name("history-case-qrels-v1.json")
-TOP_K = 3
+TOP_K = RESULT_LIMIT
 
 
 def group_scores(rows: list[dict]) -> dict:
@@ -31,6 +31,32 @@ def group_scores(rows: list[dict]) -> dict:
         "no_relevant_case_with_candidates": sum(bool(row["candidates"]) for row in no_relevant),
         "queries_with_unexpected_applicability": sum(bool(row["unexpected_applicable"]) for row in rows),
         "queries_with_missed_applicability": sum(bool(row["missed_applicable"]) for row in rows),
+    }
+
+
+def score_row(query: dict, candidates: list[dict]) -> dict:
+    relevant = set(query["relevant"])
+    expected_applicable = set(query.get("applicable", []))
+    applicable = {hit["id"] for hit in candidates if hit["status"] == "applicable"}
+    found = relevant.intersection(hit["id"] for hit in candidates)
+    return {
+        "id": query["id"],
+        "group": query["group"],
+        "relevant": query["relevant"],
+        "expected_applicable": sorted(expected_applicable),
+        "candidates": candidates,
+        "recall_at_3": len(found) / len(relevant) if relevant else None,
+        "unexpected_applicable": sorted(applicable - expected_applicable),
+        "missed_applicable": sorted(expected_applicable - applicable),
+    }
+
+
+def summarize(rows: list[dict]) -> dict:
+    return {
+        "overall": group_scores(rows),
+        "groups": {group: group_scores([row for row in rows if row["group"] == group])
+                   for group in sorted({row["group"] for row in rows})},
+        "results": rows,
     }
 
 
@@ -62,27 +88,13 @@ def evaluate(corpus: Path, qrels: Path) -> dict:
             {"id": hit["case"]["id"], **hit["applicability"]}
             for hit in result.evidence[:TOP_K]
         ]
-        applicable = {hit["id"] for hit in candidates if hit["status"] == "applicable"}
-        found = relevant.intersection(hit["id"] for hit in candidates)
-        rows.append({
-            "id": query["id"],
-            "group": query["group"],
-            "relevant": query["relevant"],
-            "expected_applicable": sorted(expected_applicable),
-            "candidates": candidates,
-            "recall_at_3": len(found) / len(relevant) if relevant else None,
-            "unexpected_applicable": sorted(applicable - expected_applicable),
-            "missed_applicable": sorted(expected_applicable - applicable),
-        })
+        rows.append(score_row(query, candidates))
     return {
         "corpus_sha256": corpus_sha,
         "qrels_sha256": hashlib.sha256(raw_qrels).hexdigest(),
         "sqlite": sqlite3.sqlite_version,
         "top_k": TOP_K,
-        "overall": group_scores(rows),
-        "groups": {group: group_scores([row for row in rows if row["group"] == group])
-                   for group in sorted({row["group"] for row in rows})},
-        "results": rows,
+        **summarize(rows),
     }
 
 

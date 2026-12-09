@@ -19,6 +19,7 @@ from .registration import NAS_CAUSES, RegistrationAssessment
 MAX_CORPUS_BYTES = 1024 * 1024
 QUERY_LIMIT = 96
 RESULT_LIMIT = 3
+HISTORY_IMPLEMENTATION = "free5gc"
 KNOWN_CAUSE_TERMS = {cause: text for text, cause in NAS_CAUSES.items()}
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(?:\.[A-Za-z0-9][A-Za-z0-9_-]*)*|[\u3400-\u9fff]+")
 
@@ -77,7 +78,7 @@ def _tokens(text: str) -> list[str]:
     return list(dict.fromkeys(terms))
 
 
-def _read_cases(raw: bytes) -> dict[int, HistoricalCase]:
+def parse_history_corpus(raw: bytes) -> dict[int, HistoricalCase]:
     rows = {}
     ids = set()
     for line, entry in enumerate(raw.decode("utf-8-sig").splitlines(), 1):
@@ -108,14 +109,14 @@ def _rank(rows: dict[int, HistoricalCase], terms: list[str], stage: str | None) 
         expression = " OR ".join(f'"{term}"' for term in terms)
         return [
             row[0] for row in db.execute(
-                "SELECT rowid FROM history WHERE history MATCH ? AND implementation = 'free5gc' "
+                "SELECT rowid FROM history WHERE history MATCH ? AND implementation = ? "
                 "AND (? IS NULL OR stage = ?) ORDER BY bm25(history, 0, 0, 2.0, 1.0, 3.0), rowid LIMIT ?",
-                (expression, stage, stage, RESULT_LIMIT),
+                (expression, HISTORY_IMPLEMENTATION, stage, stage, RESULT_LIMIT),
             )
         ]
 
 
-def _applicability(
+def check_history_applicability(
     card: HistoricalCase, version: str | None, stage: str | None, nas_cause: str | None,
 ) -> dict[str, object]:
     conflicts = []
@@ -148,6 +149,16 @@ def _applicability(
     return {"status": "applicable", "reasons": []}
 
 
+def history_query_context(
+    case: CaseInput, assessment: RegistrationAssessment | None,
+) -> tuple[str | None, str | None, str]:
+    stage = "authentication" if assessment and assessment.outcome == "authentication_failure_observed" else None
+    cause = assessment.nas_5gmm_cause if assessment else None
+    nas_cause = cause.cause if cause else None
+    observed_terms = KNOWN_CAUSE_TERMS.get(nas_cause or "", "")
+    return stage, nas_cause, f"{observed_terms} {case.description}".strip()
+
+
 def lookup_history(path: Path, case: CaseInput, assessment: RegistrationAssessment | None) -> HistoryLookup:
     try:
         with path.open("rb") as stream:
@@ -157,16 +168,13 @@ def lookup_history(path: Path, case: CaseInput, assessment: RegistrationAssessme
     if len(raw) > MAX_CORPUS_BYTES:
         return HistoryLookup("invalid_corpus", error="HISTORY_FILE_TOO_LARGE")
     try:
-        rows = _read_cases(raw)
+        rows = parse_history_corpus(raw)
     except ValueError:
         return HistoryLookup("invalid_corpus", error="HISTORY_RECORD_INVALID")
 
     corpus_sha256 = hashlib.sha256(raw).hexdigest()
-    stage = "authentication" if assessment and assessment.outcome == "authentication_failure_observed" else None
-    cause = assessment.nas_5gmm_cause if assessment else None
-    nas_cause = cause.cause if cause else None
-    observed_terms = KNOWN_CAUSE_TERMS.get(nas_cause or "", "")
-    terms = _tokens(f"{observed_terms} {case.description}")[:QUERY_LIMIT]
+    stage, nas_cause, query_text = history_query_context(case, assessment)
+    terms = _tokens(query_text)[:QUERY_LIMIT]
     if not terms or not rows:
         return HistoryLookup("empty", corpus_sha256=corpus_sha256)
     try:
@@ -177,7 +185,7 @@ def lookup_history(path: Path, case: CaseInput, assessment: RegistrationAssessme
         {
             "corpus_line": line,
             "case": rows[line].model_dump(mode="json", exclude_none=True),
-            "applicability": _applicability(rows[line], case.software_version, stage, nas_cause),
+            "applicability": check_history_applicability(rows[line], case.software_version, stage, nas_cause),
         }
         for line in ranked
     ]
