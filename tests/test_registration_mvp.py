@@ -20,6 +20,7 @@ MCP_URL = "http://127.0.0.1:8765/mcp"
 OLLAMA_URL = "http://127.0.0.1:11434"
 MODEL = "qwen3.5:9b"
 DOCX_SHA256 = "7525655589b2afbf913a3194f9970b01989d35eeca26250266ddf155370499ba"
+CAUSE_LINE = "[WARN][AMF][GMM][AMF_UE_NGAP_ID:21] Authentication Failure 5GMM Cause: Synch Failure\n"
 
 
 def result_for(version="17.15.0"):
@@ -59,6 +60,67 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(3, len(events))
         self.assertEqual("authentication_failure_observed", assessment.outcome)
 
+    def test_nas_cause_retains_the_failure_and_original_cause_lines(self):
+        trace = FIXTURE.read_text(encoding="utf-8")
+        trace += CAUSE_LINE.replace("ID:21", "ID:22") + CAUSE_LINE
+        trace += "[INFO][AMF][GMM][AMF_UE_NGAP_ID:21] Send Authentication Reject\n"
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            log.write_text(trace, encoding="utf-8")
+            _, assessment = read_registration(log)
+        self.assertEqual(6, assessment.observed_at)
+        self.assertEqual(
+            {"cause": "synchronization_failure", "line": 5, "failure_line": 3},
+            assessment.to_payload()["nas_5gmm_cause"],
+        )
+
+    def test_missing_or_ambiguous_nas_cause_is_withheld(self):
+        trace = FIXTURE.read_text(encoding="utf-8")
+        prefix = "".join(trace.splitlines(keepends=True)[:2])
+        request = trace.splitlines(keepends=True)[1]
+        cases = (
+            (trace + CAUSE_LINE.replace("ID:21", "ID:22"), "authentication_failure_observed"),
+            (prefix + CAUSE_LINE, "registration_outcome_unknown"),
+            (trace + CAUSE_LINE + request, "registration_outcome_unknown"),
+            (trace + CAUSE_LINE + CAUSE_LINE.replace("Synch Failure", "Mac Failure"),
+             "authentication_failure_observed"),
+            (trace + CAUSE_LINE.replace("Synch Failure", "Unsupported diagnostic text"),
+             "authentication_failure_observed"),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            for content, outcome in cases:
+                with self.subTest(content=content):
+                    log.write_text(content, encoding="utf-8")
+                    _, assessment = read_registration(log)
+                    self.assertEqual(outcome, assessment.outcome)
+                    self.assertIsNone(assessment.nas_5gmm_cause)
+
+    def test_structured_ids_keep_another_ues_completion_out_of_the_attempt(self):
+        prefix = "[INFO][AMF][Gmm][amf_ue_ngap_id:RU:1,AU:"
+        own = prefix + "11(3GPP)][supi:SUPI:] "
+        other = prefix + "12(3GPP)][supi:REDACTED] "
+        trace = (
+            f"{own}Handle Registration Request\n"
+            f"{own}Send Authentication Request\n"
+            f"{other}Handle Registration Complete\n"
+        )
+        accept = f"{own}Send Registration Accept\n"
+        cases = (
+            ("", "registration_outcome_unknown", [1, 2], 1),
+            (accept, "registration_accept_sent", [1, 2, 4], 4),
+            (accept + f"{own}Handle Registration Complete\n", "registration_complete_observed", [1, 2, 4, 5], 5),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            for terminal_event, outcome, lines, observed_at in cases:
+                with self.subTest(outcome=outcome):
+                    log.write_text(trace + terminal_event, encoding="utf-8")
+                    events, assessment = read_registration(log)
+                    self.assertEqual(lines, [event.line for event in events])
+                    self.assertEqual(outcome, assessment.outcome)
+                    self.assertEqual(observed_at, assessment.observed_at)
+
     def test_rejects_unscoped_logs(self):
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "amf.log"
@@ -72,6 +134,7 @@ class RegistrationTests(unittest.TestCase):
 class MVPTests(unittest.IsolatedAsyncioTestCase):
     async def run_pipeline(
         self, spec_result=None, *, spec_error=None, summary_lines=None, model_status=200, show_progress=False,
+        log_path=FIXTURE, selection_overrides=None,
     ):
         server = MCPServer("3GPP test endpoint")
         requested = []
@@ -96,21 +159,23 @@ class MVPTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(DOCX_SHA256, prompt["spec_evidence"]["document_sha256"])
             self.assertNotIn("AMF_UE_NGAP_ID", payload["messages"][1]["content"])
             summary = {
-                "summary_zh": "第 3 行记录了认证失败。规范引用说明注册流程，现有证据不足以确定根因。",
+                "outcome": prompt["assessment"]["outcome"],
                 "observation_lines": summary_lines if summary_lines is not None else [1, 3],
                 "clause": "4.2.2.2.2",
             }
+            if selection_overrides:
+                summary.update(selection_overrides)
             return httpx2.Response(200, json={"done": True, "message": {"content": json.dumps(summary)}})
 
         app = server.streamable_http_app(stateless_http=True, json_response=True)
-        observations, assessment = read_registration(FIXTURE)
+        observations, assessment = read_registration(log_path)
         async with (
             app.router.lifespan_context(app),
             httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app)) as mcp_http,
             httpx2.AsyncClient(transport=httpx2.MockTransport(mock_ollama)) as ollama_http,
         ):
             report = await investigate(
-                FIXTURE.name, observations, assessment, "17.15.0",
+                log_path.name, observations, assessment, "17.15.0",
                 SpecMcpClient(mcp_http, MCP_URL), OllamaClient(ollama_http, OLLAMA_URL, MODEL),
                 show_progress=show_progress,
             )
@@ -139,8 +204,38 @@ class MVPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(["/api/tags", "/api/chat"], calls)
         self.assertEqual("complete", report["status"])
         self.assertEqual("authentication_failure_observed", report["assessment"]["outcome"])
+        self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+        self.assertIn("5GMM", report["evidence_gap"]["next_evidence"])
         self.assertEqual(DOCX_SHA256, report["normative_evidence"][0]["document_sha256"])
         self.assertEqual([1, 3], report["explanation"]["observation_lines"])
+
+    async def test_nas_cause_and_neutral_root_cause_are_rendered_from_log_evidence(self):
+        trace = FIXTURE.read_text(encoding="utf-8") + CAUSE_LINE
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            log.write_text(trace, encoding="utf-8")
+            report, _ = await self.run_pipeline(log_path=log, summary_lines=[1, 3, 4])
+            missing_citation, _ = await self.run_pipeline(log_path=log, summary_lines=[1, 3])
+        self.assertEqual("complete", report["status"])
+        self.assertEqual("synchronization_failure", report["assessment"]["nas_5gmm_cause"]["cause"])
+        self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+        self.assertIn("AUSF/UDM", report["evidence_gap"]["next_evidence"])
+        self.assertNotIn("NAS", report["evidence_gap"]["next_evidence"])
+        self.assertIn("第 4 行", report["explanation"]["summary_zh"])
+        self.assertIn("同步失败", report["explanation"]["summary_zh"])
+        self.assertEqual("UNVERIFIED_SUMMARY_REFERENCES", missing_citation["ollama"]["error"])
+        self.assertNotIn("explanation", missing_citation)
+
+    async def test_withholding_failure_event_leaves_the_outcome_unknown(self):
+        lines = FIXTURE.read_text(encoding="utf-8").splitlines(keepends=True)
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "amf.log"
+            log.write_text("".join(lines[:2]), encoding="utf-8")
+            report, _ = await self.run_pipeline(model_status=503, log_path=log)
+        self.assertEqual("registration_outcome_unknown", report["assessment"]["outcome"])
+        self.assertEqual([1, 2], [item["line"] for item in report["observations"]])
+        self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+        self.assertIn("same AMF UE", report["evidence_gap"]["next_evidence"])
 
     async def test_empty_and_out_of_scope_evidence_skip_llm(self):
         empty = dict(result_for(), hits=[])
@@ -171,3 +266,17 @@ class MVPTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual("partial", report["status"])
         self.assertEqual("UNVERIFIED_SUMMARY_REFERENCES", report["ollama"]["error"])
         self.assertNotIn("explanation", report)
+
+    async def test_rejects_model_outcome_override_or_unverified_prose(self):
+        cases = (
+            ({"outcome": "registration_complete_observed"}, "UNVERIFIED_SUMMARY_OUTCOME"),
+            ({"summary_zh": "已确认某个根因。"}, "INVALID_OLLAMA_RESPONSE"),
+        )
+        for override, error in cases:
+            with self.subTest(override=override):
+                report, _ = await self.run_pipeline(selection_overrides=override)
+                self.assertEqual("partial", report["status"])
+                self.assertEqual("authentication_failure_observed", report["assessment"]["outcome"])
+                self.assertEqual("undetermined", report["evidence_gap"]["root_cause"])
+                self.assertEqual(error, report["ollama"]["error"])
+                self.assertNotIn("explanation", report)
