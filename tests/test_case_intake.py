@@ -19,20 +19,21 @@ FAILURE = EXAMPLES / "amf-registration-sync-failure.log"
 LOOKUP = SpecLookup("found", ClauseEvidence.model_validate(result_for()["hits"][0]))
 
 
-class CaseIntakeTests(unittest.TestCase):
-    def run_cli(self, *args, lookup=LOOKUP):
-        stdout, stderr = StringIO(), StringIO()
-        with (patch.object(sys, "argv", ["free5gc_agent", *map(str, args)]),
-              patch("free5gc_agent.__main__.SpecMcpClient.registration_clause", return_value=lookup) as mcp,
-              patch("free5gc_agent.__main__.OllamaClient") as ollama,
-              redirect_stdout(stdout), redirect_stderr(stderr)):
-            try:
-                code = main()
-            except SystemExit as exc:
-                code = exc.code
-            ollama.assert_not_called()
-        return code, stdout.getvalue(), stderr.getvalue(), mcp.await_count
+def run_cli(*args, lookup=LOOKUP):
+    stdout, stderr = StringIO(), StringIO()
+    with (patch.object(sys, "argv", ["free5gc_agent", *map(str, args)]),
+          patch("free5gc_agent.__main__.SpecMcpClient.registration_clause", return_value=lookup) as mcp,
+          patch("free5gc_agent.__main__.OllamaClient") as ollama,
+          redirect_stdout(stdout), redirect_stderr(stderr)):
+        try:
+            code = main()
+        except SystemExit as exc:
+            code = exc.code
+        ollama.assert_not_called()
+    return code, stdout.getvalue(), stderr.getvalue(), mcp.await_count
 
+
+class CaseIntakeTests(unittest.TestCase):
     def test_same_case_changes_assessment_when_log_evidence_is_added_or_removed(self):
         original = FAILURE.read_bytes()
         with tempfile.TemporaryDirectory() as directory:
@@ -43,7 +44,7 @@ class CaseIntakeTests(unittest.TestCase):
                 options = ["--case", CASE]
                 if log is not None:
                     options += ["--log", log, "--log-origin", "synthetic"]
-                code, stdout, stderr, mcp_calls = self.run_cli(*options)
+                code, stdout, stderr, mcp_calls = run_cli(*options)
                 self.assertEqual(2, code, stderr)
                 self.assertEqual(1, mcp_calls)
                 reports.append(json.loads(stdout))
@@ -70,7 +71,7 @@ class CaseIntakeTests(unittest.TestCase):
         self.assertNotEqual(attached["log_source"]["sha256"], withheld["log_source"]["sha256"])
 
     def test_no_attachment_returns_report_when_mcp_is_unavailable(self):
-        code, stdout, _, mcp_calls = self.run_cli(
+        code, stdout, _, mcp_calls = run_cli(
             "--case", CASE, lookup=SpecLookup("unavailable", error="test offline"),
         )
         self.assertEqual(2, code)
@@ -93,7 +94,7 @@ class CaseIntakeTests(unittest.TestCase):
             )
             for args, error in options:
                 with self.subTest(error=error):
-                    code, stdout, stderr, mcp_calls = self.run_cli(*args)
+                    code, stdout, stderr, mcp_calls = run_cli(*args)
                     self.assertEqual(2, code)
                     self.assertIn(error, stderr)
                     self.assertEqual("", stdout)
@@ -109,7 +110,7 @@ class CaseIntakeTests(unittest.TestCase):
                                    ({"time_window": reversed_window}, "time_window")):
                 with self.subTest(field=field):
                     path.write_text(json.dumps(case | changes), encoding="utf-8")
-                    code, stdout, stderr, mcp_calls = self.run_cli("--case", path)
+                    code, stdout, stderr, mcp_calls = run_cli("--case", path)
                     self.assertEqual(2, code)
                     self.assertEqual("", stdout)
                     self.assertIn("Invalid case", stderr)
