@@ -4,6 +4,43 @@ A 5G core-network troubleshooting agent: it parses **AMF logs**, retrieves the g
 **3GPP Release-17 specification** clauses, and produces a report that separates observed
 facts, spec expectations, and honest "not enough evidence" gaps.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    subgraph Index["Indexing — offline"]
+        Z["Official ZIP / DOCX"] --> C["Clause-level chunking"]
+        C --> E["Ollama embed<br/>dense (1024) / sparse"]
+        E --> M[("Milvus<br/>dense + sparse collections")]
+    end
+
+    subgraph Agent["Troubleshooting — online"]
+        L["AMF log"] --> P["Parse per-UE events"]
+        P --> Q["Sub-questions + version pin"]
+        Q --> MC["3GPP MCP client"]
+        Q --> H["Hybrid retrieval"]
+        MC --> F["FTS5 lexical<br/>(SQLite, title-first BM25)"]
+        H --> F
+        H --> D["Dense / sparse<br/>(Milvus, COSINE / IP)"]
+        F --> R["RRF fusion (k=60)<br/>dedup by clause"]
+        D --> R
+        R --> EV["Evidence + provenance"]
+        EV --> S["Ollama summary<br/>(qwen3.5:9b)"]
+        S --> O["Report<br/>observed / spec / undetermined"]
+    end
+
+    M --> D
+```
+
+Two flows:
+
+- **Indexing (offline)** — chunk each spec at clause level, embed with a local model, and
+  store dense (and optionally sparse) vectors in Milvus. New versions are published behind
+  a readback + regression gate so a half-written index is never queryable.
+- **Troubleshooting (online)** — parse the log into per-UE events, pin the relevant spec
+  version, retrieve via **FTS5 + dense/sparse fused with RRF**, resolve back to the
+  original clause text, and generate a citation-backed report.
+
 ## What it does
 
 Given an AMF log (for example a failed UE registration), the agent:
@@ -26,30 +63,17 @@ verdict: authentication_failure_observed; root cause undetermined (missing NAS 5
 
 ## Why provenance and versioning matter
 
-Troubleshooting against 3GPP is harder than a generic document search for three reasons:
-
 1. **Specifications evolve across releases** — the same clause number changes meaning
    between versions. Citing the wrong release is worse than not citing at all.
 2. **Heavy cross-references** — the answer is often not in the clause you matched, but in
    another spec it points to (e.g. "see TS 24.501").
-3. **Auditability** — every claim must trace back to a specific version and source document.
+3. **Auditability** — every claim must trace back to a specific version and source
+   document.
 
 So the agent treats *versioned provenance* and *evidence separation* (observed vs spec vs
-inferred) as first-class, instead of producing free-form answers.
+inferred) as first-class, and degrades gracefully when a dependency is unavailable.
 
-## How it grounds answers (retrieval)
-
-The grounding layer is a **hybrid retrieval** over the 14 Release-17 specs:
-
-- **Lexical** — SQLite FTS5 (BM25, title-weighted), exact clause-number lookup.
-- **Semantic** — dense vectors in Milvus (Qwen3 / BGE-M3 embeddings).
-- **Fusion** — RRF over both paths, filtered to a single spec + version, then resolved
-  back to the original clause text with provenance.
-
-It degrades gracefully: when the vector store is unavailable it falls back to same-version
-FTS5 and reports the degradation reason.
-
-### Measured retrieval quality
+## Measured retrieval quality
 
 Evaluated on a self-built clause-level benchmark (50 queries, 5 types, 46 answerable,
 6 specs). See [`rag-eval/README.md`](rag-eval/README.md) for the reproducible report.
@@ -64,29 +88,6 @@ Evaluated on a self-built clause-level benchmark (50 queries, 5 types, 46 answer
 Controlled ablations showed the retrieval **architecture — not the embedding model — is
 the binding constraint**, and that a same-model sparse signal underperforms BM25 as a
 fusion partner.
-
-## Architecture
-
-```mermaid
-flowchart LR
-    subgraph Spec["3GPP spec service (separate repo)"]
-        W[Watcher] --> V[Validate] --> H[Webhook] --> WK[Worker: parse DOCX]
-        WK --> FTS[(SQLite FTS5)]
-        WK --> G[Golden regression gate] --> AV[Active version]
-    end
-    subgraph Agent["This repo"]
-        LOG[AMF log] --> P[Event parser]
-        P --> Q[Sub-questions]
-        Q --> MCP[3GPP MCP client]
-        MCP --> HYB[Hybrid retrieval: FTS5 + Milvus + RRF]
-        HYB --> EV[Evidence + provenance]
-        EV --> SUM[Ollama summary] --> REP[Report]
-    end
-    AV --> MCP
-```
-
-The 3GPP ingestion service lives in a companion repository:
-[`Howardgu007/3gpp_spec_downloader`](https://github.com/Howardgu007/3gpp_spec_downloader).
 
 ## Repository layout
 
@@ -111,6 +112,11 @@ python -m free5gc_agent --log examples/amf-registration-auth-failure.log --model
 # reproduce the retrieval evaluation
 python rag-eval/eval_retrieval.py --top-k 5
 ```
+
+## Related
+
+The versioned 3GPP ingestion service lives in the companion repository
+[`Howardgu007/3gpp_spec_downloader`](https://github.com/Howardgu007/3gpp_spec_downloader).
 
 ## Limitations
 
