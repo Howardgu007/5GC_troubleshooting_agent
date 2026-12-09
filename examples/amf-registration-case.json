@@ -1,6 +1,7 @@
 {
   "case_id": "AMF-DEMO-001",
   "description": "Synthetic case: UE registration stalls during authentication.",
+  "software_version": "v4.3.0",
   "time_window": {
     "start": "2026-12-08T01:30:00Z",
     "end": "2026-12-08T01:31:00Z"

@@ -36,6 +36,9 @@ class CaseInput(BaseModel):
 
     case_id: str = Field(min_length=1, max_length=128)
     description: str = Field(min_length=1, max_length=4096)
+    software_version: str | None = Field(
+        default=None, max_length=32, pattern=r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
+    )
     time_window: CaseTimeWindow | None = None
     runtime: CaseRuntime | None = None
 
