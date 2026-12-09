@@ -1,5 +1,6 @@
 """Recognize registration events in a single, bounded AMF log slice."""
 
+import hashlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -81,12 +82,28 @@ class RegistrationAssessment:
         return NEXT_EVIDENCE.get(self.outcome)
 
 
+@dataclass(frozen=True)
+class RegistrationTrace:
+    observations: list[Observation]
+    assessment: RegistrationAssessment
+    sha256: str
+
+
 def read_registration(log_path: Path) -> tuple[list[Observation], RegistrationAssessment]:
+    trace = load_registration_trace(log_path)
+    return trace.observations, trace.assessment
+
+
+def load_registration_trace(log_path: Path) -> RegistrationTrace:
     with log_path.open("rb") as stream:
         raw_log = stream.read(MAX_LOG_BYTES + 1)
     if len(raw_log) > MAX_LOG_BYTES:
         raise ValueError("Provide an AMF log slice no larger than 2 MiB.")
+    observations, assessment = _parse_registration(raw_log)
+    return RegistrationTrace(observations, assessment, hashlib.sha256(raw_log).hexdigest())
 
+
+def _parse_registration(raw_log: bytes) -> tuple[list[Observation], RegistrationAssessment]:
     trace = []
     nas_causes = []
     for line_number, line in enumerate(raw_log.decode("utf-8-sig").splitlines(), 1):

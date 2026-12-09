@@ -75,7 +75,37 @@ integrations/    Patches bridging the 3GPP spec service
 
 ## Getting started
 
-Requirements: Python 3.12+, a running 3GPP spec service MCP, and Ollama (`qwen3.5:9b`).
+Use Python 3.12+ and install the Agent with `python -m pip install -e .`.
+The 3GPP MCP supplies versioned normative evidence. A local Ollama model enables
+the optional case summary.
+
+### Run a case with or without an AMF attachment
+
+```bash
+# Same synthetic case, first with a symptom only and then with an AMF attachment.
+python -m free5gc_agent --case examples/amf-registration-case.json
+python -m free5gc_agent --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic
+```
+
+The case JSON contains `case_id`, `description`, and an optional `time_window`
+whose start and end include timezone offsets. The window is supplied context.
+Attach one bounded AMF log slice with `--log`. The report records its basename,
+SHA-256 and declared origin alongside the original line numbers. The default
+origin is `user_supplied`. Use `public_replay`, `synthetic` or `lab_capture` for
+known sample provenance. Without an attachment, the observation list is empty
+and the report identifies the AMF evidence to collect. A referenced unreadable
+or invalid attachment produces an input error on stderr.
+
+Case mode invokes Ollama only when an AMF log and an explicit `--model` are supplied
+and MCP returns the requested clause. The CLI emits JSON and exits 2 for valid
+partial reports. The local case regression uses a stub for the spec lookup.
+
+```bash
+python -m unittest discover -s tests -p test_case_intake.py -v
+```
+
+### Run an AMF log directly
 
 ```bash
 # run the troubleshooting agent against a registration log

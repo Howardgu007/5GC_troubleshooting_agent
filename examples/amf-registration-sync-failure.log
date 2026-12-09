@@ -1,0 +1,4 @@
+2026-12-08T01:30:00Z [INFO][AMF][GMM][AMF_UE_NGAP_ID:21] Handle Registration Request
+2026-12-08T01:30:00Z [INFO][AMF][GMM][AMF_UE_NGAP_ID:21] Send Authentication Request
+2026-12-08T01:30:01Z [INFO][AMF][GMM][AMF_UE_NGAP_ID:21] Handle Authentication Failure
+2026-12-08T01:30:01Z [WARN][AMF][GMM][AMF_UE_NGAP_ID:21] Authentication Failure 5GMM Cause: Synch Failure
