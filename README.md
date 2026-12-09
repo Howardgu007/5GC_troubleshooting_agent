@@ -3,7 +3,7 @@
 A 5G core-network troubleshooting agent for **UE registration cases**. It takes a case
 description with an optional AMF log, retrieves a pinned **3GPP** clause through **MCP**,
 and reports observed events, normative evidence, optional commit-pinned AMF code
-references, and the next evidence to collect.
+references, historical case context, and the next evidence to collect.
 
 ## Architecture
 
@@ -20,6 +20,9 @@ flowchart TD
     F --> E
     C --> G["Optional pinned AMF source verification"]
     G --> E
+    A --> H["Optional SQLite historical case search"]
+    C --> H
+    H --> E
 ```
 
 The 3GPP spec service is a separate repository
@@ -39,7 +42,9 @@ and is consumed here only through its **MCP** interface.
    response version, and records the archive URL and document SHA-256.
 3. **Verifies** the AMF source reference for a synchronization failure when the case
    specifies both runtime commits and the Git objects are available.
-4. **Reports** the evidence gap. A case description alone yields no observed events.
+4. **Searches** an optional local historical case corpus and checks software version,
+   authentication protocol, and NAS cause before marking a match applicable.
+5. **Reports** the evidence gap. A case description alone yields no observed events.
    If enabled, Ollama selects citations for a summary rendered from the program's assessment.
 
 Selected fields from the synthetic synchronization-failure case:
@@ -72,7 +77,7 @@ inferred) as first-class, and degrades gracefully when a dependency is unavailab
 ```
 free5gc_agent/   Agent: log parsing, MCP client, Ollama summary, retrieval experiments
 rag-eval/        Retrieval-layer evaluation: qrels, harness, ablation scripts, report
-examples/        Synthetic registration case and AMF log samples
+examples/        Synthetic registration case, AMF logs, and curated public case summaries
 tests/           Unit tests
 specs/           Project specifications and design docs
 integrations/    Patches bridging the 3GPP spec service
@@ -143,6 +148,35 @@ See `code.status` for missing inputs, mismatched versions or Git read failures.
 python -m unittest discover -s tests -p test_code_evidence.py -v
 ```
 
+### Search historical cases
+
+Use a Python SQLite build with FTS5 and pass the bundled JSONL corpus to the case CLI.
+
+```bash
+python -m free5gc_agent --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic \
+  --history-cases examples/public-fault-cases.jsonl
+```
+
+The corpus contains 13 public case summaries with source URLs, source locators,
+and resolution evidence levels. Search filters on the free5GC implementation and
+the authentication stage when observed, then ranks up to three results with BM25.
+The case's optional `software_version` is the reported free5GC release. It is
+independent of the 3GPP version and the Git commit pins used by the other evidence
+domains.
+
+`historical_evidence` includes the JSONL line, original-source reference, and
+`applicability` status. Matching known conditions yields `applicable`, incomplete
+context yields `reference_only`, and a verified field conflict yields
+`not_applicable`. Check the historical `evidence_status` for its resolution record.
+The current assessment and root-cause gap continue to derive from current evidence.
+Add `--history-cases` to the source-evidence command above to include all four
+evidence domains in one report.
+
+```bash
+python -m unittest discover -s tests -p test_case_history.py -v
+```
+
 ### Run an AMF log directly
 
 ```bash
@@ -162,8 +196,9 @@ The CLI is verified with synthetic cases, public free5GC log replays, and a loca
 MCP backed by a pinned TS 23.502 catalog. The case replays use the structured report
 without Ollama. Legacy summary regression uses a local Ollama response stub.
 Commit-pinned source evidence is exercised with the synthetic AMF synchronization
-failure. Fresh free5GC and UERANSIM captures and Jira/Confluence retrieval are
-separate acceptance steps.
+failure. Local historical case search is exercised with the bundled public case corpus
+and controlled applicability tests. Fresh free5GC and UERANSIM captures and live
+Jira/Confluence connectors are separate acceptance steps.
 
 ## License
 

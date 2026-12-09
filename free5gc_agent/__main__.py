@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 
 import httpx2
 
+from .case_history import lookup_history
 from .case_input import LOG_ORIGINS, CaseInput, read_case
 from .code_evidence import lookup_amf_source
 from .ollama_summary import OllamaClient
@@ -84,6 +85,13 @@ async def run(args: argparse.Namespace, case: CaseInput | None, trace: Registrat
             )
             report["code"] = {"status": source.status, "error": source.error}
             report["implementation_evidence"] = [asdict(source.evidence)] if source.evidence else []
+        if args.history_cases is not None:
+            history = lookup_history(args.history_cases, case, trace.assessment if trace else None)
+            report["history"] = {
+                "status": history.status, "error": history.error, "corpus": args.history_cases.name,
+                "corpus_sha256": history.corpus_sha256,
+            }
+            report["historical_evidence"] = history.evidence
     return report
 
 
@@ -106,6 +114,7 @@ def main() -> int:
     parser.add_argument("--log-origin", choices=LOG_ORIGINS, help="Declared origin of a case log attachment.")
     parser.add_argument("--free5gc-repo", type=Path, help="Local free5GC Git repository for the case's runtime pin.")
     parser.add_argument("--amf-repo", type=Path, help="Local free5GC AMF Git repository for source evidence.")
+    parser.add_argument("--history-cases", type=Path, help="Local JSONL corpus of historical case summaries.")
     parser.add_argument("--version", default="17.15.0", help="Pinned TS 23.502 version.")
     parser.add_argument("--mcp-url", type=endpoint, default="http://127.0.0.1:8765/mcp")
     parser.add_argument("--ollama-url", type=endpoint, default="http://127.0.0.1:11434")
@@ -115,6 +124,8 @@ def main() -> int:
         parser.error("Provide --case or --log.")
     if args.log_origin and (args.case is None or args.log is None):
         parser.error("--log-origin requires both --case and --log.")
+    if args.history_cases is not None and args.case is None:
+        parser.error("--history-cases requires --case.")
     if args.free5gc_repo is not None or args.amf_repo is not None:
         if args.case is None or args.free5gc_repo is None or args.amf_repo is None:
             parser.error("Source evidence requires --case, --free5gc-repo and --amf-repo together.")
