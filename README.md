@@ -9,20 +9,18 @@ references, historical case context, and the next evidence to collect.
 
 ```mermaid
 flowchart TD
-    A["Registration case or AMF log"] --> B{"AMF log supplied?"}
-    B -->|Yes| C["Parse events for one UE attempt"]
-    B -->|No| D["Identify the missing log"]
-    C --> E["JSON report"]
-    D --> E
-    S["MCP returns the pinned TS 23.502 clause"] --> E
-    C --> F["Optional Ollama citation selection"]
-    S --> F
-    F --> E
-    C --> G["Optional pinned AMF source verification"]
-    G --> E
-    A --> H["Optional SQLite historical case search"]
-    C --> H
-    H --> E
+    I["Case JSON with optional AMF log, or direct log"] --> V{"Inputs valid?"}
+    V -->|No| X["Input error on stderr"]
+    V -->|Yes| L["Parse one UE attempt when a log is supplied"]
+    L --> S["Request the pinned clause through 3GPP MCP"]
+    S --> R["Build report with observations, spec lookup and gaps"]
+    R --> M{"Log and clause present, model configured?"}
+    M -->|Yes| O["Validate Ollama citation selection"]
+    M -->|No| C["Attach case and log metadata in case mode"]
+    O --> C
+    C --> G["Add verified AMF source if configured"]
+    G --> H["Add ranked historical cases if configured"]
+    H --> P["Emit JSON report on stdout"]
 ```
 
 The 3GPP spec service is a separate repository
@@ -33,19 +31,31 @@ and is consumed here only through its **MCP** interface.
 > and their evaluation in [`rag-eval/`](rag-eval/) — see
 > [`rag-eval/README.md`](rag-eval/README.md).
 
-## What it does
+## How evidence enters the report
 
-1. **Accepts** a registration case. With an AMF attachment, it parses a single UE
-   attempt and records the observed outcome and its line. A recognized NAS 5GMM
-   cause includes the cause line and the matching Authentication Failure line.
-2. **Retrieves** TS 23.502 §4.2.2.2.2 (General Registration) from MCP, checks the
-   response version, and records the archive URL and document SHA-256.
-3. **Verifies** the AMF source reference for a synchronization failure when the case
-   specifies both runtime commits and the Git objects are available.
-4. **Searches** an optional local historical case corpus and checks software version,
-   authentication protocol, and NAS cause before marking a match applicable.
-5. **Reports** the evidence gap. A case description alone yields no observed events.
-   If enabled, Ollama selects citations for a summary rendered from the program's assessment.
+Each [CLI run](free5gc_agent/__main__.py) builds a fresh JSON report in memory
+from the current inputs and lookup results. To include a new attachment,
+rerun the case with that log slice. Redirect stdout to keep the report.
+
+| Evidence domain | Input and checks | JSON fields |
+| --- | --- | --- |
+| AMF observations | Parse one UE registration attempt from the supplied log. A recognized NAS cause is tied to the matching Authentication Failure line. | `observations` carries event and original line, `assessment` carries the observed outcome and linked cause when present. Case mode adds `log_source` with basename, SHA-256 and declared origin. |
+| 3GPP specification | Request TS 23.502 §4.2.2.2.2 from MCP with the explicit version. Validate the response schema, clause, release and version before recording the excerpt. | `normative_evidence` carries up to one clause with the archive URL and document SHA-256. `mcp` records the lookup status and error. |
+| AMF source | With both local Git repos configured, require the observed synchronization-failure cause. Check the free5GC commit's AMF gitlink, then find and verify the matching source branch in the pinned AMF commit. | `implementation_evidence` carries up to one reference with repo, commit, file, source line, excerpt and corresponding log line. `code` records the lookup status and error. |
+| Historical cases | With a corpus configured, filter by free5GC and the observed authentication stage, when available. Rank up to three cards with SQLite BM25, then classify applicability by software version, protocol and NAS cause. | `historical_evidence` carries the case card, JSONL line, original source locator and applicability reasons. `history` records the lookup status, error and corpus SHA-256 when available. |
+
+An omitted log yields empty observations and a request for AMF evidence. A
+missing or failed configured lookup leaves its evidence list empty and records
+the status or error. The CLI omits the optional code and history fields when
+their sources are unconfigured. The report keeps the other evidence that was
+collected.
+
+Ollama receives the log observations, assessment and validated clause. Program
+code verifies its citation selection and renders `explanation`. The code and
+history lookups run after this step. The top-level `status` becomes `complete`
+when the optional explanation is rendered. A four-domain report can have
+`status: partial` and exit code 2 with the summary disabled. The
+`evidence_gap`, when present, records the missing evidence and root-cause status.
 
 Selected fields from the synthetic synchronization-failure case:
 
@@ -170,12 +180,29 @@ domains.
 context yields `reference_only`, and a verified field conflict yields
 `not_applicable`. Check the historical `evidence_status` for its resolution record.
 The current assessment and root-cause gap continue to derive from current evidence.
-Add `--history-cases` to the source-evidence command above to include all four
-evidence domains in one report.
 
 ```bash
 python -m unittest discover -s tests -p test_case_history.py -v
 ```
+
+### Run all four evidence lookups
+
+Start the 3GPP MCP service and prepare the local Git repositories as described
+above. This command runs the synthetic synchronization-failure case with all
+four sources and writes the JSON report to a file.
+
+```bash
+python -m free5gc_agent --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git \
+  --history-cases examples/public-fault-cases.jsonl > four-domain-report.json
+```
+
+In this replay, AMF line 3 records Authentication Failure and line 4 records
+synchronization failure. The report includes TS 23.502 V17.15.0, the source
+reference for the matching AMF branch, and two historical candidates. The
+root cause is `undetermined`. The next evidence requested is correlated AUSF
+and UDM logs for the same authentication attempt.
 
 ### Run an AMF log directly
 
@@ -211,9 +238,11 @@ python rag-eval/replay_four_domains.py \
   --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
 ```
 
-The historical evaluation scores recall and applicability separately. The replay checks the
-complete four-domain report and then withdraws an individual cause, code version, spec version,
-or history source. See [evaluation details](rag-eval/README.md#历史案例检索与四域回放).
+The historical evaluation scores recall and applicability separately. The replay
+checks the report with all four sources configured and then withdraws a cause,
+changes a code or spec version, or removes the history source. A separate
+post-report audit of references is planned. See
+[evaluation details](rag-eval/README.md#历史案例检索与四域回放).
 
 The optional [historical retrieval comparison](rag-eval/README.md#历史案例向量对照) uses local
 Ollama to measure dense retrieval and RRF against the same frozen BM25 baseline. The
