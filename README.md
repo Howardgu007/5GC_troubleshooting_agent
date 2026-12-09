@@ -1,36 +1,78 @@
 # free5GC Troubleshooting Agent
 
-A versioned retrieval-augmented agent for 5G core-network troubleshooting: it grounds
-answers in **3GPP Release-17 specifications** with full provenance (spec / release /
-version / clause / SHA-256 / official URL) and correlates them with **live AMF logs**.
+A 5G core-network troubleshooting agent: it parses **AMF logs**, retrieves the governing
+**3GPP Release-17 specification** clauses, and produces a report that separates observed
+facts, spec expectations, and honest "not enough evidence" gaps.
 
-The retrieval layer is a hybrid RAG — **BM25 (SQLite FTS5) + dense vectors (Milvus) fused
-with RRF** — evaluated on a self-built clause-level benchmark.
+## What it does
 
-## Why this is hard
+Given an AMF log (for example a failed UE registration), the agent:
 
-Generic RAG over PDFs breaks on 3GPP for three reasons:
+1. **Parses** the log into per-UE events — `Registration Request → Authentication Request
+   → Authentication Failure`.
+2. **Pins** the relevant spec versions and retrieves the clauses that govern each step.
+3. **Correlates** every spec claim with the exact log line that triggered it.
+4. **Generates** a citation-backed summary. When the evidence cannot establish a root
+   cause, it reports `undetermined` rather than guessing.
+
+Example output:
+
+```
+log:     Authentication Failure at line 3
+spec:    TS 23.502 §4.2.2.2.2 General Registration      (v17.15.0)
+         TS 24.501 §8.2.4  AUTHENTICATION FAILURE         (v17.18.1)
+verdict: authentication_failure_observed; root cause undetermined (missing NAS 5GMM cause)
+```
+
+## Why provenance and versioning matter
+
+Troubleshooting against 3GPP is harder than a generic document search for three reasons:
 
 1. **Specifications evolve across releases** — the same clause number changes meaning
    between versions. Citing the wrong release is worse than not citing at all.
 2. **Heavy cross-references** — the answer is often not in the clause you matched, but in
    another spec it points to (e.g. "see TS 24.501").
-3. **Auditability** — every retrieved fact must trace back to a specific version and
-   source document.
+3. **Auditability** — every claim must trace back to a specific version and source document.
 
-This project treats *version governance, provenance, and hybrid retrieval* as first-class
-concerns instead of bolting them on after the fact.
+So the agent treats *versioned provenance* and *evidence separation* (observed vs spec vs
+inferred) as first-class, instead of producing free-form answers.
+
+## How it grounds answers (retrieval)
+
+The grounding layer is a **hybrid retrieval** over the 14 Release-17 specs:
+
+- **Lexical** — SQLite FTS5 (BM25, title-weighted), exact clause-number lookup.
+- **Semantic** — dense vectors in Milvus (Qwen3 / BGE-M3 embeddings).
+- **Fusion** — RRF over both paths, filtered to a single spec + version, then resolved
+  back to the original clause text with provenance.
+
+It degrades gracefully: when the vector store is unavailable it falls back to same-version
+FTS5 and reports the degradation reason.
+
+### Measured retrieval quality
+
+Evaluated on a self-built clause-level benchmark (50 queries, 5 types, 46 answerable,
+6 specs). See [`rag-eval/README.md`](rag-eval/README.md) for the reproducible report.
+
+| Mode | Recall@5 | MRR@5 | nDCG@5 |
+| --- | ---: | ---: | ---: |
+| FTS5 baseline | 0.4964 | 0.4529 | 0.4542 |
+| Dense (Qwen3) | 0.6630 | 0.5714 | 0.5660 |
+| Dense (BGE-M3) | 0.7029 | 0.5659 | 0.5899 |
+| **Hybrid (BM25 + dense + RRF)** | **0.8116** | **0.7152** | **0.7148** |
+
+Controlled ablations showed the retrieval **architecture — not the embedding model — is
+the binding constraint**, and that a same-model sparse signal underperforms BM25 as a
+fusion partner.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
     subgraph Spec["3GPP spec service (separate repo)"]
-        W[Watcher] --> V[Validate] --> O[Outbox] --> H[Webhook] --> I[Inbox]
-        I --> WK[Worker: parse DOCX]
+        W[Watcher] --> V[Validate] --> H[Webhook] --> WK[Worker: parse DOCX]
         WK --> FTS[(SQLite FTS5)]
-        WK --> G[Golden regression gate]
-        G --> AV[Active version]
+        WK --> G[Golden regression gate] --> AV[Active version]
     end
     subgraph Agent["This repo"]
         LOG[AMF log] --> P[Event parser]
@@ -38,36 +80,13 @@ flowchart LR
         Q --> MCP[3GPP MCP client]
         MCP --> HYB[Hybrid retrieval: FTS5 + Milvus + RRF]
         HYB --> EV[Evidence + provenance]
-        EV --> SUM[Ollama summary]
-        SUM --> REP[Report]
+        EV --> SUM[Ollama summary] --> REP[Report]
     end
     AV --> MCP
 ```
 
-The 3GPP spec ingestion service lives in a companion repository:
+The 3GPP ingestion service lives in a companion repository:
 [`Howardgu007/3gpp_spec_downloader`](https://github.com/Howardgu007/3gpp_spec_downloader).
-
-## Retrieval quality
-
-Evaluated on a self-built clause-level benchmark (50 queries, 5 types, 46 answerable,
-6 specs). See [`rag-eval/README.md`](rag-eval/README.md) for the full reproducible report.
-
-| Mode | Recall@5 | MRR@5 | nDCG@5 |
-| --- | ---: | ---: | ---: |
-| FTS5 baseline (production `query_clauses`) | 0.4964 | 0.4529 | 0.4542 |
-| Dense (Qwen3-embedding 0.6B) | 0.6630 | 0.5714 | 0.5660 |
-| Dense (BGE-M3) | 0.7029 | 0.5659 | 0.5899 |
-| BGE-M3 sparse | 0.7065 | 0.5391 | 0.5631 |
-| **Hybrid (BM25 + dense + RRF)** | **0.8116** | **0.7152** | **0.7148** |
-
-Controlled ablations (Qwen vs BGE-M3 dense/sparse, identical chunks and queries) showed
-the retrieval **architecture — not the embedding model — is the binding constraint**, and
-that a same-model sparse signal underperforms BM25 as a fusion partner.
-
-## Corpus
-
-14 Release-17 specifications (6,043 clauses, 6,897 vector chunks): TS 23.501/502/503,
-24.501, 29.5xx (SBA services), 33.501 (security), 38.413 (NGAP).
 
 ## Repository layout
 
@@ -95,6 +114,8 @@ python rag-eval/eval_retrieval.py --top-k 5
 
 ## Limitations
 
+- Currently demonstrated with a synthetic AMF authentication-failure log; real free5GC +
+  UERANSIM end-to-end runs are the next step.
 - Evaluation set is self-built and single-annotated; cross-spec reference resolution and
   near-miss "no answer" rejection are separate, not-yet-scored axes.
 - Single-machine local deployment — not a multi-tenant/production service.
