@@ -1,24 +1,22 @@
 # free5GC Troubleshooting Agent
 
-A 5G core-network troubleshooting agent: it parses **AMF logs**, queries the governing
-**3GPP Release-17 specification** clauses through the spec service's **MCP** interface,
-and produces a report that separates observed facts, spec expectations, and honest
-"not enough evidence" gaps.
+A 5G core-network troubleshooting agent for **UE registration cases**. It takes a case
+description with an optional AMF log, retrieves a pinned **3GPP** clause through **MCP**,
+and reports observed events, normative evidence, and the next evidence to collect.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    A["AMF log"] --> B["Parse per-UE events<br/>(registration / auth / ...)"]
-    B --> C["Split into sub-questions<br/>+ pin spec versions"]
-    C --> D["MCP client"]
-    D -->|"search_3gpp_clauses"| E["3GPP spec service<br/>(MCP: versioned clause search)"]
-    E -->|"clause + version + SHA-256"| D
-    D --> F["Spec evidence"]
-    B --> G["Correlate evidence with log lines"]
-    F --> G
-    G --> H["Ollama summary<br/>(qwen3.5:9b)"]
-    H --> I["Report<br/>observed / spec / undetermined"]
+    A["Registration case or AMF log"] --> B{"AMF log supplied?"}
+    B -->|Yes| C["Parse events for one UE attempt"]
+    B -->|No| D["Identify the missing log"]
+    C --> E["JSON report"]
+    D --> E
+    S["MCP returns the pinned TS 23.502 clause"] --> E
+    C --> F["Optional Ollama citation selection"]
+    S --> F
+    F --> E
 ```
 
 The 3GPP spec service is a separate repository
@@ -31,23 +29,25 @@ and is consumed here only through its **MCP** interface.
 
 ## What it does
 
-Given an AMF log (for example a failed UE registration), the agent:
+1. **Accepts** a registration case. With an AMF attachment, it parses a single UE
+   attempt and records the observed outcome and its line. A recognized NAS 5GMM
+   cause includes the cause line and the matching Authentication Failure line.
+2. **Retrieves** TS 23.502 §4.2.2.2.2 (General Registration) from MCP, checks the
+   response version, and records the archive URL and document SHA-256.
+3. **Reports** the evidence gap. A case description alone yields no observed events.
+   If enabled, Ollama selects citations for a summary rendered from the program's assessment.
 
-1. **Parses** the log into per-UE events — `Registration Request → Authentication Request
-   → Authentication Failure`.
-2. **Retrieves** TS 23.502 §4.2.2.2.2 from MCP at the requested version and verifies
-   document provenance.
-3. **Records** the observed outcome and its source line. A recognized NAS 5GMM
-   cause includes its own line and the matching Authentication Failure line.
-4. **Renders** a summary from the program's assessment and validated citations.
-   Ollama selects citations, and missing root-cause evidence yields `undetermined`.
+Selected fields from the synthetic synchronization-failure case:
 
-Example output:
-
-```
-log:     Authentication Failure at line 3
-spec:    TS 23.502 §4.2.2.2.2 General Registration      (v17.15.0)
-verdict: authentication_failure_observed; root cause undetermined (missing NAS 5GMM cause)
+```json
+{
+  "assessment": {
+    "outcome": "authentication_failure_observed",
+    "observed_at": 3,
+    "nas_5gmm_cause": {"cause": "synchronization_failure", "line": 4, "failure_line": 3}
+  },
+  "evidence_gap": {"root_cause": "undetermined"}
+}
 ```
 
 ## Why provenance and versioning matter
@@ -67,7 +67,7 @@ inferred) as first-class, and degrades gracefully when a dependency is unavailab
 ```
 free5gc_agent/   Agent: log parsing, MCP client, Ollama summary, retrieval experiments
 rag-eval/        Retrieval-layer evaluation: qrels, harness, ablation scripts, report
-examples/        Sample AMF registration auth-failure logs
+examples/        Synthetic registration case and AMF log samples
 tests/           Unit tests
 specs/           Project specifications and design docs
 integrations/    Patches bridging the 3GPP spec service
@@ -75,9 +75,11 @@ integrations/    Patches bridging the 3GPP spec service
 
 ## Getting started
 
-Use Python 3.12+ and install the Agent with `python -m pip install -e .`.
-The 3GPP MCP supplies versioned normative evidence. A local Ollama model enables
-the optional case summary.
+Use Python 3.11+ and install the Agent with `python -m pip install -e .`.
+Start the 3GPP spec service with TS 23.502 V17.15.0 indexed for the commands below.
+The Agent defaults to `http://127.0.0.1:8765/mcp`. Use `--mcp-url` to select another
+endpoint and `--version` to select another indexed TS 23.502 version.
+A local Ollama model enables the optional case summary.
 
 ### Run a case with or without an AMF attachment
 
@@ -118,11 +120,13 @@ and the structured `RU:…,AU:…(3GPP)` tag. The report includes an `evidence_g
 with the next evidence to collect when authentication fails, registration
 acceptance is unconfirmed, or the registration outcome is unknown.
 
-## Limitations
+## Validation and scope
 
-- Verified with a synthetic sample and replays of published free5GC logs.
-  Fresh free5GC and UERANSIM lab captures are a separate acceptance step.
-- Single-machine local deployment — not a multi-tenant/production service.
+The CLI is verified with synthetic cases, public free5GC log replays, and a local
+MCP backed by a pinned TS 23.502 catalog. The case replays use the structured report
+without Ollama. Legacy summary regression uses a local Ollama response stub.
+Fresh free5GC and UERANSIM captures, commit-pinned source evidence, and Jira/Confluence
+retrieval are separate acceptance steps.
 
 ## License
 
