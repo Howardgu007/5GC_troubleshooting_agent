@@ -17,13 +17,6 @@ from .registration import Observation, RegistrationAssessment, read_registration
 from .spec_mcp import VERSION_PATTERN, SpecMcpClient
 
 
-NEXT_EVIDENCE = {
-    "authentication_failure_observed": "NAS 5GMM cause and correlated AUSF/UDM logs for the same AMF UE.",
-    "registration_accept_sent": "Registration Complete or UE-side registration status for the same AMF UE.",
-    "registration_outcome_unknown": "Later AMF events or UE-side registration status for the same AMF UE.",
-}
-
-
 async def investigate(
     log_name: str, observations: list[Observation], assessment: RegistrationAssessment,
     version: str, spec: SpecMcpClient, ollama: OllamaClient, *, show_progress: bool = False,
@@ -36,12 +29,12 @@ async def investigate(
         "log": log_name,
         "spec_version": version,
         "observations": [asdict(obs) for obs in observations],
-        "assessment": asdict(assessment),
+        "assessment": assessment.to_payload(),
         "normative_evidence": [],
         "mcp": {"status": lookup.status, "error": lookup.error},
         "ollama": {"status": "skipped_missing_spec_evidence", "model": ollama.model},
     }
-    if next_evidence := NEXT_EVIDENCE.get(assessment.outcome):
+    if next_evidence := assessment.next_evidence():
         report["evidence_gap"] = {"root_cause": "undetermined", "next_evidence": next_evidence}
     if lookup.evidence is None:
         return report

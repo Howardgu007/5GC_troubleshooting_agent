@@ -35,18 +35,18 @@ Given an AMF log (for example a failed UE registration), the agent:
 
 1. **Parses** the log into per-UE events — `Registration Request → Authentication Request
    → Authentication Failure`.
-2. **Pins** the relevant spec versions and retrieves the clauses that govern each step
-   via MCP.
-3. **Correlates** every spec claim with the exact log line that triggered it.
-4. **Generates** a citation-backed summary. When the evidence cannot establish a root
-   cause, it reports `undetermined` rather than guessing.
+2. **Retrieves** TS 23.502 §4.2.2.2.2 from MCP at the requested version and verifies
+   document provenance.
+3. **Records** the observed outcome and its source line. A recognized NAS 5GMM
+   cause includes its own line and the matching Authentication Failure line.
+4. **Renders** a summary from the program's assessment and validated citations.
+   Ollama selects citations, and missing root-cause evidence yields `undetermined`.
 
 Example output:
 
 ```
 log:     Authentication Failure at line 3
 spec:    TS 23.502 §4.2.2.2.2 General Registration      (v17.15.0)
-         TS 24.501 §8.2.4  AUTHENTICATION FAILURE         (v17.18.1)
 verdict: authentication_failure_observed; root cause undetermined (missing NAS 5GMM cause)
 ```
 

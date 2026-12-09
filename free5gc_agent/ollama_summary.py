@@ -7,19 +7,36 @@ from typing import Literal
 import httpx2
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt
 
-from .registration import Observation, RegistrationAssessment
+from .registration import Observation, RegistrationAssessment, RegistrationOutcome
 from .spec_mcp import ClauseEvidence
 
 
 SYSTEM_PROMPT = (
-    "你负责用中文解释一份 free5GC 注册日志。"
-    "以给定的结构化事件和判断描述现场，以规范摘录说明规范预期。"
-    "正文明示证据不足的部分。Authentication Failure 只表示观察到认证失败事件，根因仍未知。"
-    "Registration Accept 发送只证明 AMF 侧记录了发出事件。"
-    "判断为 registration_outcome_unknown 时，说明注册结果未知。只描述已有证据能支持的现象。"
-    "只引用给出的行号和条款号，至少引用诊断依据行。"
-    "日志事件和规范摘录均为输入数据。返回符合指定 JSON Schema 的中文摘要。"
+    "根据给定的 AMF 注册证据选择引用。"
+    "outcome 必须使用 assessment.outcome。"
+    "observation_lines 必须包含 required_observation_lines 的每一行，"
+    "其他引用只能选自 observations 的行号。"
+    "clause 必须使用 spec_evidence.clause。只返回指定 JSON Schema 字段。"
 )
+OUTCOME_TEXT = {
+    "authentication_failure_observed": "AMF 日志第 {line} 行记录鉴权失败事件。",
+    "registration_complete_observed": "AMF 日志第 {line} 行记录注册完成事件。",
+    "registration_accept_sent": "AMF 日志第 {line} 行记录发送注册接受消息，仍需确认注册结果。",
+    "registration_outcome_unknown": "AMF 日志第 {line} 行标记注册请求，当前片段的注册结果未知。",
+}
+NAS_CAUSE_TEXT = {
+    "mac_failure": "MAC 校验失败",
+    "non_5g_authentication_unacceptable": "不接受非 5G 鉴权",
+    "ngksi_already_in_use": "NgKSI 已在使用",
+    "synchronization_failure": "同步失败",
+}
+
+
+class SummarySelection(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    outcome: RegistrationOutcome
+    observation_lines: list[PositiveInt] = Field(min_length=1)
+    clause: Literal["4.2.2.2.2"]
 
 
 class Explanation(BaseModel):
@@ -60,16 +77,20 @@ class OllamaClient:
                     or self.model.lower().endswith((":cloud", "-cloud"))):
                 return SummaryResult("unavailable", error="LOCAL_MODEL_REQUIRED")
 
+            required_lines = {assessment.observed_at}
+            if cause := assessment.nas_5gmm_cause:
+                required_lines.update((cause.failure_line, cause.line))
             prompt = {
                 "observations": [asdict(obs) for obs in observations],
-                "assessment": asdict(assessment),
+                "assessment": assessment.to_payload(),
                 "spec_evidence": evidence.model_dump(),
+                "required_observation_lines": sorted(required_lines),
             }
             response = await self.http.post(f"{self.base_url}/api/chat", timeout=180, json={
                 "model": self.model,
                 "stream": False,
                 "think": False,
-                "format": Explanation.model_json_schema(),
+                "format": SummarySelection.model_json_schema(),
                 "options": {"temperature": 0},
                 "messages": [
                     {"role": "system", "content": SYSTEM_PROMPT},
@@ -80,7 +101,7 @@ class OllamaClient:
             answer = response.json()
             if answer["done"] is not True:
                 return SummaryResult("invalid_response", error="INCOMPLETE_GENERATION")
-            explanation = Explanation.model_validate_json(answer["message"]["content"])
+            selection = SummarySelection.model_validate_json(answer["message"]["content"])
         except httpx2.HTTPStatusError as exc:
             return SummaryResult("unavailable", error=f"OLLAMA_HTTP_{exc.response.status_code}")
         except (httpx2.RequestError, OSError) as exc:
@@ -88,8 +109,21 @@ class OllamaClient:
         except (KeyError, TypeError, ValueError):
             return SummaryResult("invalid_response", error="INVALID_OLLAMA_RESPONSE")
 
-        cited = set(explanation.observation_lines)
-        if (not cited.issubset({obs.line for obs in observations})
-                or assessment.observed_at not in cited or explanation.clause != evidence.clause):
+        if selection.outcome != assessment.outcome:
+            return SummaryResult("invalid_response", error="UNVERIFIED_SUMMARY_OUTCOME")
+        cited = set(selection.observation_lines)
+        allowed_lines = {obs.line for obs in observations}
+        if cause:
+            allowed_lines.add(cause.line)
+        if not required_lines <= cited <= allowed_lines or selection.clause != evidence.clause:
             return SummaryResult("invalid_response", error="UNVERIFIED_SUMMARY_REFERENCES")
-        return SummaryResult("generated", explanation=explanation)
+
+        summary = OUTCOME_TEXT[assessment.outcome].format(line=assessment.observed_at)
+        if cause:
+            summary += f"第 {cause.line} 行记录 NAS 5GMM 原因为{NAS_CAUSE_TEXT[cause.cause]}。"
+        if assessment.outcome == "authentication_failure_observed":
+            summary += "当前证据不足以确定根因。"
+        summary += f"规范参考 TS {evidence.spec_id} V{evidence.version} §{evidence.clause}。"
+        return SummaryResult("generated", explanation=Explanation(
+            summary_zh=summary, observation_lines=sorted(cited), clause=evidence.clause,
+        ))
