@@ -200,6 +200,21 @@ failure. Local historical case search is exercised with the bundled public case 
 and controlled applicability tests. Fresh free5GC and UERANSIM captures and live
 Jira/Confluence connectors are separate acceptance steps.
 
+Run the frozen historical search queries and the four-domain replay from the repository root.
+The replay uses the local MCP catalog with TS 23.502 V17.15.0 and the two Git
+repositories prepared above.
+
+```bash
+python -m unittest discover -s tests -v
+python rag-eval/eval_history_cases.py
+python rag-eval/replay_four_domains.py \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
+```
+
+The historical evaluation scores recall and applicability separately. The replay checks the
+complete four-domain report and then withdraws an individual cause, code version, spec version,
+or history source. See [evaluation details](rag-eval/README.md#历史案例检索与四域回放).
+
 ## License
 
 [MIT](LICENSE)
