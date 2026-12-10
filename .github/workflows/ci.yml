@@ -81,7 +81,6 @@ jobs:
           --health-cmd "pg_isready -h 127.0.0.1 -U ci_admin -d agent_b7_test"
           --health-interval 5s --health-timeout 3s --health-retries 12
     env:
-      AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_b7_test
       AGENT_RUN_B7_MCP_URL: http://127.0.0.1:18765/mcp
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -122,12 +121,14 @@ jobs:
           git -C local_db/b7/amf.git cat-file -e 9fc0ac3f7f178136266896ab41c2b5206af19943^{commit}
       - name: Native PostgreSQL and process-level B7 acceptance
         env:
+          AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_b7_test
           AGENT_RUN_B7_FREE5GC_REPO: local_db/b7/free5gc.git
           AGENT_RUN_B7_AMF_REPO: local_db/b7/amf.git
         run: python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
       - name: Container B7 acceptance with the same official sources
         shell: bash
         env:
+          AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_b7_test
           AGENT_RUN_B7_IMAGE: b7-agent:${{ github.sha }}
           AGENT_RUN_B7_FREE5GC_REPO: /src/local_db/b7/free5gc.git
           AGENT_RUN_B7_AMF_REPO: /src/local_db/b7/amf.git
