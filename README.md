@@ -145,11 +145,10 @@ report without a model.
 
 The optional Run service registers a fixed case input in PostgreSQL and stores
 the submitted Run and its initial task together. The Worker validates the
-registered input and parses its pinned AMF log in two recoverable preparation
-steps. It then collects four source domains in separate steps and leaves the
-Run at `awaiting_audit`. The independent report audit below uses the existing
-CLI. The API binds to loopback in this example and uses the tenant and actor
-from deployment configuration.
+registered input, parses its pinned AMF log and collects four evidence domains
+in separate steps. At `awaiting_audit`, the Worker reads those references back
+from their sources and publishes a report version. The API binds to loopback
+in this example and uses the tenant and actor from deployment configuration.
 
 Install the optional service dependencies. The Docker commands create a
 separate PostgreSQL 17 test database with a named volume and loopback port.
@@ -166,16 +165,20 @@ docker exec 5gc-agent-run-db pg_isready -h 127.0.0.1 -U agent_admin -d agent_run
 docker exec -i 5gc-agent-run-db psql -v ON_ERROR_STOP=1 -U agent_admin -d agent_runs <<'SQL'
 CREATE ROLE agent_runtime LOGIN PASSWORD 'local-runtime';
 CREATE ROLE agent_worker LOGIN PASSWORD 'local-worker';
+CREATE ROLE agent_reviewer LOGIN PASSWORD 'local-reviewer';
 SQL
 
 export AGENT_RUN_ADMIN_DSN=postgresql://agent_admin:local-admin@127.0.0.1:15432/agent_runs
-python -m free5gc_agent.run_service.admin migrate --runtime-role agent_runtime --worker-role agent_worker
+python -m free5gc_agent.run_service.admin migrate --runtime-role agent_runtime \
+  --worker-role agent_worker --reviewer-role agent_reviewer
 python -m free5gc_agent.run_service.admin register-case \
   --tenant demo --actor operator --input-revision demo-v1 \
   --case examples/amf-registration-case.json \
   --log examples/amf-registration-sync-failure.log --log-origin synthetic
 
 export AGENT_RUN_DSN=postgresql://agent_runtime:local-runtime@127.0.0.1:15432/agent_runs
+# Optional for an API instance operated by a reviewer.
+export AGENT_RUN_REVIEWER_DSN=postgresql://agent_reviewer:local-reviewer@127.0.0.1:15432/agent_runs
 export AGENT_RUN_TENANT_ID=demo AGENT_RUN_ACTOR_ID=operator
 python -m uvicorn free5gc_agent.run_service.api:from_environment --factory --host 127.0.0.1 --port 8080
 ```
@@ -213,9 +216,11 @@ export AGENT_RUN_HISTORY_CASES=examples/public-fault-cases.jsonl
 python -m free5gc_agent.run_service.worker
 ```
 
-Use the API's Run URL to check for `checkpoint_step: 6` and
-`status: awaiting_audit`. GET `/v1/runs/{run_id}/evidence` returns the scoped
-references and a status for each processed source. GET
+At `checkpoint_step: 6`, the Run is ready for audit. The Worker publishes
+a report with `references_verified` when all four domains verify or
+`needs_review` when evidence is missing or has changed. GET
+`/v1/runs/{run_id}/evidence` returns scoped references, source statuses and
+the current case evidence revision. GET
 `/v1/runs/{run_id}/evidence/{evidence_id}` reads a single reference by ID.
 Evidence records contain structured locators, content hashes and selected
 structured details. A missing source or mismatched 3GPP version appears in
@@ -234,6 +239,19 @@ API uses `AGENT_RUN_QUEUE_LIMIT` (default 100 active Runs) and
 `AGENT_RUN_TIMEOUT_SECONDS` (default 900 seconds). A full queue returns
 `503` for new Runs while retries of accepted requests can retrieve their
 existing IDs.
+
+GET `/v1/runs/{run_id}/reports` returns report history, newest first. GET
+`/v1/runs/{run_id}/reports/{version}` retrieves one immutable version with its
+current validity. Each claim carries its evidence ID. The fixed sample's
+root cause remains `undetermined`.
+
+A reviewer can POST to `/v1/runs/{run_id}/evidence/{evidence_id}/withdraw` with
+`operation_id`, `expected_revision` from the evidence list, and `reason`.
+Repeating the same operation returns the saved event. A conflicting revision
+or operation returns `409`. The old report is flagged if it cited that
+evidence and its affected claim summary is hidden. If the newest report was
+affected, the Worker picks up a new audit and saves another version. Continue
+the Worker or invoke it once more with `--once`.
 
 GitHub Actions runs the native PostgreSQL intake and recovery tests separately
 from the CLI unit tests. To repeat them against a dedicated disposable database, install

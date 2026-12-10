@@ -33,8 +33,10 @@ class Evidence(BaseModel):
     content_sha256: str
     details: dict
     created_at: datetime
+    status: Literal["active", "withdrawn"] = "active"
 
 
 class EvidenceList(BaseModel):
     items: list[Evidence]
     source_status: dict[EvidenceDomain, str]
+    evidence_revision: int
