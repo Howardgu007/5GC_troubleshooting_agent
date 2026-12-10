@@ -7,7 +7,9 @@ import psycopg
 from psycopg import sql
 
 
-def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list[int]:
+def migrate(
+    dsn: str, runtime_role: str, worker_role: str | None = None, reviewer_role: str | None = None,
+) -> list[int]:
     applied = []
     source = files(__package__).joinpath("migrations")
     migrations = sorted((item for item in source.iterdir() if item.name.endswith(".sql")), key=lambda item: item.name)
@@ -44,6 +46,10 @@ def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list
         conn.execute(sql.SQL("GRANT SELECT ON agent_runs.case_inputs TO {}").format(role))
         conn.execute(sql.SQL("GRANT SELECT ON agent_runs.run_steps, agent_runs.run_evidence TO {}").format(role))
         conn.execute(sql.SQL("""
+            GRANT SELECT ON agent_runs.cases, agent_runs.evidence_withdrawals,
+                agent_runs.report_versions, agent_runs.report_evidence TO {}
+        """).format(role))
+        conn.execute(sql.SQL("""
             GRANT SELECT, INSERT ON agent_runs.runs, agent_runs.run_tasks,
                 agent_runs.idempotency_keys TO {}
         """).format(role))
@@ -61,4 +67,18 @@ def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list
                 ON agent_runs.run_tasks TO {}
             """).format(worker))
             conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.run_steps, agent_runs.run_evidence TO {}").format(worker))
+            conn.execute(sql.SQL("GRANT SELECT ON agent_runs.cases, agent_runs.evidence_withdrawals TO {}").format(worker))
+            conn.execute(sql.SQL("""
+                GRANT SELECT, INSERT ON agent_runs.report_versions, agent_runs.report_evidence TO {}
+            """).format(worker))
+        if reviewer_role is not None:
+            reviewer = sql.Identifier(reviewer_role)
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA agent_runs TO {}").format(reviewer))
+            conn.execute(sql.SQL("""
+                GRANT SELECT ON agent_runs.cases, agent_runs.runs, agent_runs.run_evidence,
+                    agent_runs.report_versions, agent_runs.report_evidence TO {}
+            """).format(reviewer))
+            conn.execute(sql.SQL("GRANT UPDATE (evidence_revision) ON agent_runs.cases TO {}").format(reviewer))
+            conn.execute(sql.SQL("GRANT UPDATE (status, last_error) ON agent_runs.runs TO {}").format(reviewer))
+            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.evidence_withdrawals TO {}").format(reviewer))
     return applied

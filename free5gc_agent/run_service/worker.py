@@ -5,67 +5,26 @@ import json
 import os
 import time
 from pathlib import Path
-from typing import Literal
 
 import psycopg
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
+from pydantic import TypeAdapter
 
-from ..case_input import CaseInput
-from ..registration import RegistrationTrace, load_registration_trace
 from ..spec_mcp import endpoint
 from .evidence_collection import (
     Collection, EvidenceSources, collect_history, collect_source, collect_spec, from_log, log_assessment,
 )
-from .models import WORKFLOW_REVISION, Name, sha256_json
+from .models import Name
+from .report_store import ReportStore
+from .review import review_once
+from .run_inputs import InputError, RegisteredInput, read_log, registered_input
 from .worker_store import PREPARATION_STEPS, Claim, LostLeaseError, WorkerStore
 
 
-class InputError(Exception):
-    def __init__(self, code: str, *, retryable: bool = False):
-        super().__init__(code)
-        self.code = code
-        self.retryable = retryable
-
-
-class LogInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    path: Path
-    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
-    origin: Literal["user_supplied", "synthetic", "public_replay", "lab_capture"]
-
-
-class RegisteredInput(BaseModel):
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    case: CaseInput
-    log: LogInput | None
-
-
 def _registered_input(claim: Claim) -> RegisteredInput:
-    if claim.workflow_revision != WORKFLOW_REVISION:
-        raise InputError("unsupported_workflow_revision")
-    if sha256_json(claim.payload) != claim.input_sha256:
-        raise InputError("case_input_changed")
-    try:
-        registered = RegisteredInput.model_validate_json(json.dumps(claim.payload))
-    except ValidationError as exc:
-        raise InputError("invalid_case_input") from exc
-    if registered.case.case_id != claim.case_id or (registered.log and not registered.log.path.is_absolute()):
-        raise InputError("invalid_case_input")
-    return registered
-
-
-def _read_log(log: LogInput) -> RegistrationTrace:
-    try:
-        trace = load_registration_trace(log.path)
-    except OSError as exc:
-        raise InputError("registered_log_unavailable", retryable=True) from exc
-    except ValueError as exc:
-        raise InputError("invalid_registered_log") from exc
-    if trace.sha256 != log.sha256:
-        raise InputError("registered_log_changed")
-    return trace
+    return registered_input(
+        claim.payload, case_id=claim.case_id, input_sha256=claim.input_sha256,
+        workflow_revision=claim.workflow_revision,
+    )
 
 
 def inspect_step(claim: Claim) -> dict:
@@ -76,7 +35,7 @@ def inspect_step(claim: Claim) -> dict:
                 "log_attached": registered.log is not None}
     if registered.log is None:
         return {"log_status": "not_attached"}
-    trace = _read_log(registered.log)
+    trace = read_log(registered.log)
     return {
         "log_status": "parsed",
         "log_sha256": trace.sha256,
@@ -92,7 +51,7 @@ def collect_step(claim: Claim, sources: EvidenceSources) -> Collection:
         log = registered.log
         if log is None:
             return Collection("not_attached")
-        return from_log(_read_log(log), registered.case, claim.input_revision, log.origin)
+        return from_log(read_log(log), registered.case, claim.input_revision, log.origin)
     if claim.step_name == "collect_spec_evidence":
         return collect_spec(sources, claim.spec_version)
     assessment = log_assessment(claim.log_preparation)
@@ -127,7 +86,7 @@ def run_once(store: WorkerStore, sources: EvidenceSources | None = None) -> dict
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="Process at most one queued step.")
+    parser.add_argument("--once", action="store_true", help="Process at most one queued step or report review.")
     parser.add_argument("--poll-seconds", type=float, default=1.0)
     args = parser.parse_args()
     if not 0.1 <= args.poll_seconds <= 60:
@@ -157,11 +116,17 @@ def main() -> int:
     except (ValueError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
 
+    reports = ReportStore(store.dsn)
+    prefer_review = False
     try:
         while True:
-            result = run_once(store, sources)
+            if prefer_review:
+                result = review_once(reports, store.tenant_id, sources) or run_once(store, sources)
+            else:
+                result = run_once(store, sources) or review_once(reports, store.tenant_id, sources)
             if result is not None:
                 print(json.dumps(result), flush=True)
+                prefer_review = result["step"] != "review_report"
             if args.once:
                 return 0
             if result is None:

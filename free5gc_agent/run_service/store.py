@@ -32,6 +32,15 @@ _RUN_COLUMNS = """
     r.workflow_revision, r.status, r.created_at, r.checkpoint_step, r.last_error
 """
 
+_EVIDENCE_VIEW = """
+    SELECT e.evidence_id, e.domain, e.step_index, e.content_sha256, e.created_at,
+        CASE WHEN w.evidence_id IS NULL THEN e.locator ELSE '{}'::jsonb END AS locator,
+        CASE WHEN w.evidence_id IS NULL THEN e.details ELSE '{}'::jsonb END AS details,
+        CASE WHEN w.evidence_id IS NULL THEN 'active' ELSE 'withdrawn' END AS status
+    FROM agent_runs.run_evidence AS e
+    LEFT JOIN agent_runs.evidence_withdrawals AS w USING (tenant_id, run_id, evidence_id)
+"""
+
 
 def register_case_input(
     dsn: str, identity: Identity, case_id: str, input_revision: str, payload: dict,
@@ -102,14 +111,16 @@ class RunStore:
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
             conn.isolation_level = IsolationLevel.REPEATABLE_READ
             visible = conn.execute("""
-                SELECT 1 FROM agent_runs.runs WHERE tenant_id = %s AND run_id = %s
+                SELECT c.evidence_revision FROM agent_runs.runs AS r
+                JOIN agent_runs.cases AS c USING (tenant_id, case_id)
+                WHERE r.tenant_id = %s AND r.run_id = %s
             """, params).fetchone()
             if visible is None:
                 return None
-            records = conn.execute("""
-                SELECT evidence_id, domain, step_index, locator, content_sha256, details, created_at
-                FROM agent_runs.run_evidence WHERE tenant_id = %s AND run_id = %s
-                ORDER BY step_index, evidence_id
+            records = conn.execute(f"""
+                {_EVIDENCE_VIEW}
+                WHERE e.tenant_id = %s AND e.run_id = %s
+                ORDER BY e.step_index, e.evidence_id
             """, params).fetchall()
             steps = conn.execute("""
                 SELECT step_name, output->>'source_status' AS status
@@ -119,13 +130,14 @@ class RunStore:
                 items=[Evidence.model_validate(record) for record in records],
                 source_status={EVIDENCE_STEPS[s["step_name"]]: s["status"] for s in steps
                                if s["step_name"] in EVIDENCE_STEPS and s["status"] is not None},
+                evidence_revision=visible["evidence_revision"],
             )
 
     def get_evidence(self, tenant_id: str, run_id: UUID, evidence_id: UUID) -> Evidence | None:
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
-            row = conn.execute("""
-                SELECT evidence_id, domain, step_index, locator, content_sha256, details, created_at
-                FROM agent_runs.run_evidence WHERE tenant_id = %s AND run_id = %s AND evidence_id = %s
+            row = conn.execute(f"""
+                {_EVIDENCE_VIEW}
+                WHERE e.tenant_id = %s AND e.run_id = %s AND e.evidence_id = %s
             """, (tenant_id, run_id, evidence_id)).fetchone()
         return Evidence.model_validate(row) if row is not None else None
 

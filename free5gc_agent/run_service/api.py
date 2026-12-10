@@ -11,12 +11,18 @@ from pydantic import TypeAdapter
 
 from .evidence import Evidence, EvidenceList
 from .models import WORKFLOW_REVISION, IdempotencyKey, Identity, Revision, Run, RunRequest
+from .report_models import ReportVersion, Withdrawal, WithdrawalRequest
+from .report_store import ReportStore, WithdrawalConflictError
 from .store import IdempotencyConflictError, InputNotFoundError, QueueFullError, RunStore
 
 
-def create_app(store: RunStore, identity: Identity, workflow_revision: str = WORKFLOW_REVISION) -> FastAPI:
+def create_app(
+    store: RunStore, identity: Identity, workflow_revision: str = WORKFLOW_REVISION,
+    *, reviewer: ReportStore | None = None,
+) -> FastAPI:
     revision = TypeAdapter(Revision).validate_python(workflow_revision)
     app = FastAPI(title="5GC Agent Run API")
+    reports = ReportStore(store.dsn)
 
     @app.exception_handler(psycopg.OperationalError)
     async def unavailable(_request: Request, _error: psycopg.OperationalError) -> JSONResponse:
@@ -60,10 +66,39 @@ def create_app(store: RunStore, identity: Identity, workflow_revision: str = WOR
             raise HTTPException(404, "Evidence not found.")
         return item
 
+    @app.get("/v1/runs/{run_id}/reports")
+    def list_reports(run_id: UUID) -> list[ReportVersion]:
+        versions = reports.list_reports(identity.tenant_id, run_id)
+        if versions is None:
+            raise HTTPException(404, "Run not found.")
+        return versions
+
+    @app.get("/v1/runs/{run_id}/reports/{version}")
+    def get_report(run_id: UUID, version: int) -> ReportVersion:
+        if not 1 <= version <= 2147483647:
+            raise HTTPException(404, "Report version not found.")
+        versions = reports.list_reports(identity.tenant_id, run_id, version)
+        if not versions:
+            raise HTTPException(404, "Report version not found.")
+        return versions[0]
+
+    @app.post("/v1/runs/{run_id}/evidence/{evidence_id}/withdraw")
+    def withdraw(run_id: UUID, evidence_id: UUID, request: WithdrawalRequest) -> Withdrawal:
+        if reviewer is None:
+            raise HTTPException(403, "This API instance has no evidence reviewer configured.")
+        try:
+            event = reviewer.withdraw(identity, run_id, evidence_id, request)
+        except WithdrawalConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
+        if event is None:
+            raise HTTPException(404, "Evidence not found.")
+        return event
+
     return app
 
 
 def from_environment() -> FastAPI:
+    reviewer_dsn = os.environ.get("AGENT_RUN_REVIEWER_DSN")
     return create_app(
         RunStore(
             os.environ["AGENT_RUN_DSN"],
@@ -72,4 +107,5 @@ def from_environment() -> FastAPI:
         ),
         Identity(tenant_id=os.environ["AGENT_RUN_TENANT_ID"], actor_id=os.environ["AGENT_RUN_ACTOR_ID"]),
         os.environ.get("AGENT_RUN_WORKFLOW_REVISION", WORKFLOW_REVISION),
+        reviewer=ReportStore(reviewer_dsn) if reviewer_dsn else None,
     )

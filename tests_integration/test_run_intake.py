@@ -7,6 +7,7 @@ import secrets
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -24,6 +25,9 @@ from free5gc_agent.run_service.api import create_app
 from free5gc_agent.run_service.evidence_collection import EvidenceSources
 from free5gc_agent.run_service.migrate import migrate
 from free5gc_agent.run_service.models import Identity, Run, RunRequest
+from free5gc_agent.run_service.report_models import ClaimDraft, ReportDraft, WithdrawalRequest
+from free5gc_agent.run_service.report_store import ReportStore
+from free5gc_agent.run_service.review import audit_snapshot, review_once
 from free5gc_agent.run_service.store import (
     InputRevisionConflictError,
     RunStore,
@@ -47,16 +51,18 @@ class RunIntakeIntegrationTests(unittest.TestCase):
             raise unittest.SkipTest("Set AGENT_RUN_TEST_DSN to an isolated PostgreSQL test database.")
         cls.role = "intake_test_" + uuid4().hex
         cls.worker_role = "worker_test_" + uuid4().hex
+        cls.reviewer_role = "reviewer_test_" + uuid4().hex
         password = secrets.token_hex(18)
         with psycopg.connect(cls.admin_dsn) as conn:
-            for name in (cls.role, cls.worker_role):
+            for name in (cls.role, cls.worker_role, cls.reviewer_role):
                 conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
                     sql.Identifier(name), sql.Literal(password),
                 ))
                 cls.addClassCleanup(cls._drop_role, name)
         cls.runtime_dsn = make_conninfo(cls.admin_dsn, user=cls.role, password=password)
         cls.worker_dsn = make_conninfo(cls.admin_dsn, user=cls.worker_role, password=password)
-        migrate(cls.admin_dsn, cls.role, cls.worker_role)
+        cls.reviewer_dsn = make_conninfo(cls.admin_dsn, user=cls.reviewer_role, password=password)
+        migrate(cls.admin_dsn, cls.role, cls.worker_role, cls.reviewer_role)
 
     @classmethod
     def _drop_role(cls, role):
@@ -72,9 +78,9 @@ class RunIntakeIntegrationTests(unittest.TestCase):
             self.admin_dsn, self.identity, REQUEST["case_id"], REQUEST["input_revision"], INPUT,
         )
 
-    def client(self, identity=None, revision="registration-v1", raise_server_exceptions=True):
+    def client(self, identity=None, revision="registration-v1", raise_server_exceptions=True, *, reviewer=None):
         return TestClient(
-            create_app(self.store, identity or self.identity, revision),
+            create_app(self.store, identity or self.identity, revision, reviewer=reviewer),
             raise_server_exceptions=raise_server_exceptions,
         )
 
@@ -498,3 +504,127 @@ os._exit(38)
         self.assertEqual(len(ledger.items), 1)
         self.assertEqual(ledger.items[0].domain, "log")
         self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).checkpoint_step, 3)
+
+    def _review_fixture(self) -> tuple[Run, EvidenceSources]:
+        case, free5gc, amf = self._pinned_case()
+        run = self._evidence_run(case)
+        sources = EvidenceSources(
+            "http://spec.fixture/mcp", free5gc, amf, CASE_PATH.with_name("public-fault-cases.jsonl"),
+        )
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec()):
+            for _ in range(6):
+                self.assertEqual(run_once(self._worker(), sources)["outcome"], "completed")
+        return run, sources
+
+    def _publish_report(self, sources: EvidenceSources) -> dict:
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec()):
+            result = review_once(ReportStore(self.worker_dsn), self.identity.tenant_id, sources)
+        self.assertIsNotNone(result)
+        return result
+
+    def test_report_versions_respect_withdrawal_and_preserve_unrelated_reports(self):
+        run, sources = self._review_fixture()
+        self.assertEqual(self._publish_report(sources)["outcome"], "references_verified")
+
+        request = RunRequest.model_validate({**REQUEST, "input_revision": "ledger-v1"})
+        companion, _ = self.store.submit(self.identity, "companion", request, "registration-v1")
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec()):
+            for _ in range(6):
+                self.assertEqual(run_once(self._worker(), sources)["outcome"], "completed")
+        self.assertEqual(self._publish_report(sources)["run_id"], str(companion.run_id))
+
+        report_url = f"/v1/runs/{run.run_id}/reports"
+        reviewer = ReportStore(self.reviewer_dsn)
+        with self.client(reviewer=reviewer) as client, self.client() as read_only:
+            original = client.get(f"{report_url}/1").json()
+            self.assertEqual(original["status"], "references_verified")
+            self.assertEqual(original["root_cause"], "undetermined")
+            spec = next(claim for claim in original["claims"] if claim["domain"] == "spec")
+            source_url = f"/v1/runs/{run.run_id}/evidence/{spec['evidence_id']}"
+            revoke = {"operation_id": "withdraw-spec", "expected_revision": 0, "reason": "Review wrong applicability"}
+            self.assertEqual(read_only.post(f"{source_url}/withdraw", json=revoke).status_code, 403)
+            event = client.post(f"{source_url}/withdraw", json=revoke)
+            self.assertEqual(event.status_code, 200, event.text)
+            self.assertEqual(event.json()["affected_versions"], [1])
+            self.assertEqual(event.json()["withdrawn_by"], self.identity.actor_id)
+            self.assertEqual(client.post(f"{source_url}/withdraw", json=revoke).json(), event.json())
+            self.assertEqual(
+                client.post(f"{source_url}/withdraw", json={**revoke, "reason": "Different"}).status_code, 409,
+            )
+            item = read_only.get(source_url).json()
+            self.assertEqual((item["status"], item["locator"], item["details"]), ("withdrawn", {}, {}))
+            self.assertEqual(read_only.get(f"/v1/runs/{run.run_id}/evidence").json()["evidence_revision"], 1)
+            historical = client.get(f"{report_url}/1").json()
+            self.assertEqual((historical["audit_status"], historical["status"]),
+                             ("references_verified", "needs_review"))
+            redacted = next(claim for claim in historical["claims"] if claim["domain"] == "spec")
+            self.assertEqual((redacted["evidence_status"], redacted["summary"]), ("withdrawn", None))
+            unaffected = client.get(f"/v1/runs/{companion.run_id}/reports/1").json()
+            self.assertEqual(unaffected["status"], "references_verified")
+            self.assertEqual(self._publish_report(sources)["report_version"], 2)
+            latest = client.get(report_url).json()
+            self.assertEqual([entry["version"] for entry in latest], [2, 1])
+            self.assertEqual(latest[0]["source_checks"]["spec"], "no_active_evidence")
+            self.assertEqual(latest[0]["status"], "needs_review")
+            self.assertNotIn(spec["evidence_id"], [claim["evidence_id"] for claim in latest[0]["claims"]])
+            self.assertEqual(client.get(f"{report_url}/1").json(), historical)
+        with psycopg.connect(self.admin_dsn) as conn:
+            count = conn.execute("""
+                SELECT count(*) FROM agent_runs.evidence_withdrawals WHERE tenant_id = %s AND run_id = %s
+            """, (self.identity.tenant_id, run.run_id)).fetchone()[0]
+            self.assertEqual(count, 1)
+            stored = conn.execute("""
+                SELECT summary FROM agent_runs.report_evidence WHERE tenant_id = %s AND run_id = %s
+                    AND version = 1 AND evidence_id = %s
+            """, (self.identity.tenant_id, run.run_id, spec["evidence_id"])).fetchone()[0]
+            self.assertEqual(stored, spec["summary"])
+
+    def test_publication_and_withdrawal_are_serialized_on_case_revision(self):
+        run, sources = self._review_fixture()
+        reviews = ReportStore(self.worker_dsn)
+        snapshot = reviews.next_review(self.identity.tenant_id)
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec()):
+            draft = audit_snapshot(snapshot, sources)
+        self.assertEqual(draft.audit_status, "references_verified")
+        with self.assertRaises(ValueError):
+            reviews.publish(self.identity.tenant_id, snapshot, ReportDraft(draft.source_checks, ()))
+        witness = next(item for item in snapshot.evidence if item.domain == "spec")
+        request = WithdrawalRequest(operation_id="race-withdraw", expected_revision=0, reason="Withdraw during review")
+        barrier = threading.Barrier(2, timeout=10)
+
+        def publish():
+            barrier.wait()
+            return reviews.publish(self.identity.tenant_id, snapshot, draft)
+
+        def withdraw():
+            barrier.wait()
+            return ReportStore(self.reviewer_dsn).withdraw(self.identity, run.run_id, witness.evidence_id, request)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            publication = pool.submit(publish)
+            cancellation = pool.submit(withdraw)
+            version, event = publication.result(timeout=20), cancellation.result(timeout=20)
+        self.assertEqual(event.evidence_revision, 1)
+        self.assertEqual(event.affected_versions, [1] if version is not None else [])
+        self.assertIsNone(reviews.publish(self.identity.tenant_id, snapshot, draft))
+        for report in reviews.list_reports(self.identity.tenant_id, run.run_id):
+            self.assertEqual(report.status, "needs_review")
+            self.assertTrue(all(claim.evidence_id != witness.evidence_id or not claim.summary for claim in report.claims))
+        self.assertEqual(self._publish_report(sources)["outcome"], "needs_review")
+
+    def test_independent_review_rejects_drift_and_foreign_references(self):
+        run, sources = self._review_fixture()
+        reviews = ReportStore(self.worker_dsn)
+        snapshot = reviews.next_review(self.identity.tenant_id)
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec("17.16.0")):
+            draft = audit_snapshot(snapshot, sources)
+        self.assertEqual(draft.source_checks["spec"], "version_mismatch")
+        with self.assertRaises(ValueError):
+            reviews.publish(self.identity.tenant_id, snapshot, ReportDraft(
+                draft.source_checks, (ClaimDraft(uuid4(), "Foreign evidence"),),
+            ))
+        self.assertEqual(reviews.publish(self.identity.tenant_id, snapshot, draft), 1)
+        self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).status, "needs_review")
+        report = reviews.list_reports(self.identity.tenant_id, run.run_id)[0]
+        self.assertEqual(report.status, "needs_review")
+        self.assertNotIn("spec", [claim.domain for claim in report.claims])
