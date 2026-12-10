@@ -204,6 +204,44 @@ reference for the matching AMF branch, and two historical candidates. The
 root cause is `undetermined`. The next evidence requested is correlated AUSF
 and UDM logs for the same authentication attempt.
 
+### Audit the report's references
+
+Run the independent audit against the saved report. The auditor supplies the
+trusted source inputs explicitly. It derives the lookup targets from those
+inputs and compares them with the case binding and four structured evidence
+domains in the report.
+
+```mermaid
+flowchart TD
+    R["Saved registration report"] --> A["Compare structured references"]
+    S["Trusted case, log, spec version and source paths"] --> V["Read AMF log, 3GPP MCP, Git and JSONL"]
+    V --> A
+    A --> D{"All reference checks verified?"}
+    D -->|Yes| P["References verified"]
+    D -->|No| H["Needs review with field paths or source errors"]
+```
+
+```bash
+python -m free5gc_agent.audit_report --report four-domain-report.json \
+  --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic \
+  --version 17.15.0 \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git \
+  --history-cases examples/public-fault-cases.jsonl
+```
+
+The audit JSON binds the result to the input report's SHA-256. A verified
+reference set returns `references_verified` and exits 0. A mismatch or
+unavailable source returns `needs_review` and exits 1. Invalid input returns
+exit 2. Each failed check reports either mismatched field paths, such as
+`$.normative_evidence[0].version`, or a source error. Independent checks
+continue if a source is unavailable. If the original log cannot be read, the
+source-branch binding and historical applicability also require review.
+
+The audit covers source identity and structured evidence. A verified audit of
+the synthetic case still has `root_cause: undetermined` in the original report.
+Semantic evaluation of diagnostic hypotheses is a separate step.
+
 ### Run an AMF log directly
 
 ```bash
@@ -229,19 +267,24 @@ Jira/Confluence connectors are separate acceptance steps.
 
 Run the frozen historical search queries and the four-domain replay from the repository root.
 The replay uses the local MCP catalog with TS 23.502 V17.15.0 and the two Git
-repositories prepared above.
+repositories prepared above. Fetch the alternate AMF commit for the
+version-mismatch controls.
 
 ```bash
+git -C local_db/code-demo/amf.git fetch --depth=1 --no-tags \
+  https://github.com/free5gc/amf.git e677956010827159394054e4af490ca564dc9ebc
 python -m unittest discover -s tests -v
 python rag-eval/eval_history_cases.py
 python rag-eval/replay_four_domains.py \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
+python rag-eval/audit_four_domains.py \
   --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
 ```
 
 The historical evaluation scores recall and applicability separately. The replay
 checks the report with all four sources configured and then withdraws a cause,
-changes a code or spec version, or removes the history source. A separate
-post-report audit of references is planned. See
+changes a code or spec version, or removes the history source. The audit replay
+changes saved citations and tests unavailable sources independently. See
 [evaluation details](rag-eval/README.md#历史案例检索与四域回放).
 
 The optional [historical retrieval comparison](rag-eval/README.md#历史案例向量对照) uses local

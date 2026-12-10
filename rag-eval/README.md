@@ -17,6 +17,18 @@ python rag-eval/replay_four_domains.py \
 - 四域回放包含全证据对照、移除 cause 行、AMF 提交冲突、3GPP 版本未索引、历史库不可用。验证真正的版本错误及独立证据保留。运行时提供 TS 23.502 V17.15.0，V17.99.0 用作未索引对照。
 - 两条命令都可用 `--out path.json` 保存逐条结果。这些口径与下方 3GPP 条款检索评测分别记录。
 
+### 四域引用审计
+
+按 [Agent README](../README.md#validation-and-scope) 准备固定规范版本和 Git 对象，包括冲突对照用的另一条 AMF commit。
+
+```bash
+python rag-eval/audit_four_domains.py \
+  --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git \
+  --out audit-replays.json
+```
+
+原始报告是正对照。修改报告时保持可信来源固定，分别错引另一 UE 的日志行、篡改规范版本和摘录、替换为另一个真实 AMF commit，以及交换历史案例链接。另有报告内运行版本与源码引用同时被改的对照。回源不可用组保留报告，分别撤去案例库和日志。验收要求审计通过原始报告，定位所有错配字段，并保留可独立核验的其他证据。
+
 ### 历史案例向量对照
 
 启动本地 Ollama 并确认已安装 `qwen3-embedding:0.6b` 与 `bge-m3:latest`。从仓库根目录运行，`--model` 可指定单个已安装模型。
