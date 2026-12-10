@@ -20,6 +20,7 @@ def main() -> int:
     commands = parser.add_subparsers(dest="action", required=True)
     migration = commands.add_parser("migrate")
     migration.add_argument("--runtime-role", required=True)
+    migration.add_argument("--worker-role")
     register = commands.add_parser("register-case")
     register.add_argument("--tenant", required=True)
     register.add_argument("--actor", required=True)
@@ -34,7 +35,7 @@ def main() -> int:
 
     try:
         if args.action == "migrate":
-            print(json.dumps({"applied": migrate(dsn, args.runtime_role)}))
+            print(json.dumps({"applied": migrate(dsn, args.runtime_role, args.worker_role)}))
         else:
             if args.log_origin and args.log is None:
                 parser.error("--log-origin requires --log.")

@@ -7,7 +7,7 @@ import psycopg
 from psycopg import sql
 
 
-def migrate(dsn: str, runtime_role: str) -> list[int]:
+def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list[int]:
     applied = []
     source = files(__package__).joinpath("migrations")
     migrations = sorted((item for item in source.iterdir() if item.name.endswith(".sql")), key=lambda item: item.name)
@@ -46,4 +46,18 @@ def migrate(dsn: str, runtime_role: str) -> list[int]:
             GRANT SELECT, INSERT ON agent_runs.runs, agent_runs.run_tasks,
                 agent_runs.idempotency_keys TO {}
         """).format(role))
+        if worker_role is not None:
+            worker = sql.Identifier(worker_role)
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA agent_runs TO {}").format(worker))
+            conn.execute(sql.SQL("""
+                GRANT SELECT ON agent_runs.case_inputs, agent_runs.runs, agent_runs.run_tasks TO {}
+            """).format(worker))
+            conn.execute(sql.SQL("""
+                GRANT UPDATE (status, checkpoint_step, last_error) ON agent_runs.runs TO {}
+            """).format(worker))
+            conn.execute(sql.SQL("""
+                GRANT UPDATE (available_at, lease_until, finished_at, lease_epoch, attempts)
+                ON agent_runs.run_tasks TO {}
+            """).format(worker))
+            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.run_steps TO {}").format(worker))
     return applied

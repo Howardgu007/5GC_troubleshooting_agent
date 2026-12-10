@@ -9,11 +9,11 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
-from .models import IdempotencyKey, Identity, Revision, Run, RunRequest
-from .store import IdempotencyConflictError, InputNotFoundError, RunStore
+from .models import WORKFLOW_REVISION, IdempotencyKey, Identity, Revision, Run, RunRequest
+from .store import IdempotencyConflictError, InputNotFoundError, QueueFullError, RunStore
 
 
-def create_app(store: RunStore, identity: Identity, workflow_revision: str = "registration-v1") -> FastAPI:
+def create_app(store: RunStore, identity: Identity, workflow_revision: str = WORKFLOW_REVISION) -> FastAPI:
     revision = TypeAdapter(Revision).validate_python(workflow_revision)
     app = FastAPI(title="5GC Agent Run API")
 
@@ -32,6 +32,8 @@ def create_app(store: RunStore, identity: Identity, workflow_revision: str = "re
             raise HTTPException(404, "Case input revision not found.") from exc
         except IdempotencyConflictError as exc:
             raise HTTPException(409, "Idempotency key belongs to a different request.") from exc
+        except QueueFullError as exc:
+            raise HTTPException(503, "Run queue is full.", headers={"Retry-After": "5"}) from exc
         response.headers["Location"] = f"/v1/runs/{run.run_id}"
         response.status_code = 202 if created else 200
         return run
@@ -48,7 +50,11 @@ def create_app(store: RunStore, identity: Identity, workflow_revision: str = "re
 
 def from_environment() -> FastAPI:
     return create_app(
-        RunStore(os.environ["AGENT_RUN_DSN"]),
+        RunStore(
+            os.environ["AGENT_RUN_DSN"],
+            queue_limit=int(os.environ.get("AGENT_RUN_QUEUE_LIMIT", "100")),
+            run_timeout_seconds=int(os.environ.get("AGENT_RUN_TIMEOUT_SECONDS", "900")),
+        ),
         Identity(tenant_id=os.environ["AGENT_RUN_TENANT_ID"], actor_id=os.environ["AGENT_RUN_ACTOR_ID"]),
-        os.environ.get("AGENT_RUN_WORKFLOW_REVISION", "registration-v1"),
+        os.environ.get("AGENT_RUN_WORKFLOW_REVISION", WORKFLOW_REVISION),
     )

@@ -141,13 +141,14 @@ With the official V17.15.0 baseline indexed, check `mcp.status=found` and the
 fixed clause in `normative_evidence`. Exit 2 is expected for the JSON partial
 report without a model.
 
-### Persist a Run in the local test API
+### Persist and prepare a Run in the local test API
 
 The optional Run service registers a fixed case input in PostgreSQL and stores
-the submitted Run and its initial task together. This slice stops at
-`queued`. The investigation and audit examples below use the existing CLI.
-The API binds to loopback in this example. It uses the tenant and actor from
-deployment configuration for all requests.
+the submitted Run and its initial task together. The Worker validates the
+registered input and parses its pinned AMF log in two recoverable steps.
+After both steps, the Run reaches `awaiting_evidence`. The investigation and
+audit examples below use the existing CLI. The API binds to loopback in this
+example and uses the tenant and actor from deployment configuration.
 
 Install the optional service dependencies. The Docker commands create a
 separate PostgreSQL 17 test database with a named volume and loopback port.
@@ -163,10 +164,11 @@ docker run -d --name 5gc-agent-run-db \
 docker exec 5gc-agent-run-db pg_isready -h 127.0.0.1 -U agent_admin -d agent_runs
 docker exec -i 5gc-agent-run-db psql -v ON_ERROR_STOP=1 -U agent_admin -d agent_runs <<'SQL'
 CREATE ROLE agent_runtime LOGIN PASSWORD 'local-runtime';
+CREATE ROLE agent_worker LOGIN PASSWORD 'local-worker';
 SQL
 
 export AGENT_RUN_ADMIN_DSN=postgresql://agent_admin:local-admin@127.0.0.1:15432/agent_runs
-python -m free5gc_agent.run_service.admin migrate --runtime-role agent_runtime
+python -m free5gc_agent.run_service.admin migrate --runtime-role agent_runtime --worker-role agent_worker
 python -m free5gc_agent.run_service.admin register-case \
   --tenant demo --actor operator --input-revision demo-v1 \
   --case examples/amf-registration-case.json \
@@ -177,9 +179,9 @@ export AGENT_RUN_TENANT_ID=demo AGENT_RUN_ACTOR_ID=operator
 python -m uvicorn free5gc_agent.run_service.api:from_environment --factory --host 127.0.0.1 --port 8080
 ```
 
-Wait for PostgreSQL to accept connections before creating the runtime role.
-An existing test database already has its runtime role and volume. Run the
-same migration command to apply new migrations when needed.
+Wait for PostgreSQL to accept connections before creating the roles.
+For a Stage B1–B3 database, create the Worker role and rerun the migration
+command before starting the API and Worker from this checkout.
 
 ```bash
 curl -i http://127.0.0.1:8080/v1/runs \
@@ -194,8 +196,31 @@ same Run ID. Changing the request with that key returns `409`. The RAG
 specification is explicitly pinned at submission. For attached logs, register
 the fixture from a path that will remain available to the investigation worker.
 
-GitHub Actions runs the PostgreSQL intake suite separately from the CLI unit
-tests. To repeat it against a dedicated disposable PostgreSQL database, install
+Run the Worker in another shell with access to that same log path:
+
+```bash
+export AGENT_RUN_WORKER_DSN=postgresql://agent_worker:local-worker@127.0.0.1:15432/agent_runs
+export AGENT_RUN_TENANT_ID=demo
+python -m free5gc_agent.run_service.worker --once
+python -m free5gc_agent.run_service.worker --once
+```
+
+Each invocation handles one step. Use the API's Run URL to check for
+`checkpoint_step: 2` and `status: awaiting_evidence`. Omit `--once` to poll
+the queue continuously. A Worker that exits before checkpoint commit leaves
+the task recoverable after its lease expires. A commit advances the
+checkpoint and allows another Worker to claim the next step immediately.
+
+The default lease is 30 seconds, with up to 3 attempts per step and a
+5-second retry delay. Set `AGENT_RUN_LEASE_SECONDS`, `AGENT_RUN_MAX_ATTEMPTS`
+and `AGENT_RUN_RETRY_SECONDS` in the Worker shell to tune those values. The
+API uses `AGENT_RUN_QUEUE_LIMIT` (default 100 active Runs) and
+`AGENT_RUN_TIMEOUT_SECONDS` (default 900 seconds). A full queue returns
+`503` for new Runs while retries of accepted requests can retrieve their
+existing IDs.
+
+GitHub Actions runs the native PostgreSQL intake and recovery tests separately
+from the CLI unit tests. To repeat them against a dedicated disposable database, install
 `.[run]` and `httpx`, set `AGENT_RUN_TEST_DSN` to its administrator connection
 string and run:
 

@@ -15,6 +15,7 @@ Name = Annotated[str, StringConstraints(min_length=1, max_length=128, strip_whit
 Revision = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")]
 SpecVersion = Annotated[str, StringConstraints(pattern=VERSION_PATTERN, max_length=32)]
 IdempotencyKey = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")]
+WORKFLOW_REVISION = "registration-v1"
 
 
 class Identity(BaseModel):
@@ -38,8 +39,10 @@ class Run(BaseModel):
     input_revision: Revision
     spec_version: SpecVersion
     workflow_revision: Revision
-    status: Literal["queued", "running", "retry_wait", "succeeded", "failed", "needs_review"]
+    status: Literal["queued", "running", "retry_wait", "awaiting_evidence", "succeeded", "failed", "needs_review"]
     created_at: datetime
+    checkpoint_step: int
+    last_error: str | None
 
 
 def sha256_json(document: dict) -> str:
