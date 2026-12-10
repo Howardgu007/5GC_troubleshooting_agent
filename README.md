@@ -262,6 +262,27 @@ string and run:
 python -B -m unittest discover -s tests_integration -v
 ```
 
+The [B7 acceptance test](tests_integration/test_run_e2e.py) starts an HTTP API
+process, terminates a Worker after its first committed checkpoint, and starts
+new Worker processes to complete four-domain collection and report review. It
+then withdraws the spec evidence and checks the second report version. It
+requires a disposable PostgreSQL 17 database, the official TS 23.502 V17.15.0
+MCP index, and Git repositories containing the two commits pinned in the case
+JSON. Missing inputs cause an explicit skip. From this repository root, set:
+
+```bash
+export AGENT_RUN_TEST_DSN=postgresql://ADMIN:PASSWORD@127.0.0.1:15432/agent_b7_test
+export AGENT_RUN_B7_MCP_URL=http://127.0.0.1:8765/mcp
+export AGENT_RUN_B7_FREE5GC_REPO=local_db/code-demo/free5gc.git
+export AGENT_RUN_B7_AMF_REPO=local_db/code-demo/amf.git
+python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
+```
+
+The B7 CI job is configured to repeat this test with separate API and Worker
+containers, the same official MCP service and pinned source objects. The image
+includes the optional Run API dependencies. The container path uses Linux host
+networking in the CI runner and mounts the checkout read-only as `/src`.
+
 ### Run a case with or without an AMF attachment
 
 ```bash

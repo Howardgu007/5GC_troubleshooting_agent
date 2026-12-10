@@ -64,6 +64,80 @@ jobs:
           AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_run_test
         run: python -B -m unittest discover -s tests_integration -v
 
+  b7-acceptance:
+    name: B7 official-source Run path (native and container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agent_b7_test
+          POSTGRES_USER: ci_admin
+          POSTGRES_PASSWORD: ci_postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_admin -d agent_b7_test"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    env:
+      AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_b7_test
+      AGENT_RUN_B7_MCP_URL: http://127.0.0.1:18765/mcp
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: Howardgu007/3gpp_spec_downloader
+          ref: c9e32ceb5ed6fb2019967a024062b6d65ff5f251
+          path: spec-service
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install Run and MCP dependencies
+        run: python -m pip install '.[run]' httpx
+      - name: Build official V17.15.0 index and start the MCP process
+        shell: bash
+        run: |
+          export SPEC_DATA_ROOT="$RUNNER_TEMP/b7-spec"
+          mkdir -p "$SPEC_DATA_ROOT"
+          (cd spec-service && python -m deploy.bootstrap)
+          (cd spec-service && python -B -m spec_rag.mcp_server --root "$SPEC_DATA_ROOT" --port 18765 > "$RUNNER_TEMP/b7-mcp.log" 2>&1 &)
+          for i in {1..40}; do
+            if curl --noproxy '*' --silent --max-time 2 http://127.0.0.1:18765/mcp >/dev/null; then break; fi
+            sleep 1
+          done
+          (cd spec-service && python -B -m spec_rag.mcp_smoke --url "$AGENT_RUN_B7_MCP_URL")
+      - name: Fetch the pinned free5GC and AMF objects
+        shell: bash
+        run: |
+          mkdir -p local_db/b7
+          git init --bare -q local_db/b7/free5gc.git
+          git init --bare -q local_db/b7/amf.git
+          git -C local_db/b7/free5gc.git fetch --depth=1 --no-tags https://github.com/free5gc/free5gc.git ab1280ed772ad1900a0c6c00ac4f7852eb9d491d
+          git -C local_db/b7/amf.git fetch --depth=1 --no-tags https://github.com/free5gc/amf.git 9fc0ac3f7f178136266896ab41c2b5206af19943
+          git -C local_db/b7/free5gc.git cat-file -e ab1280ed772ad1900a0c6c00ac4f7852eb9d491d^{commit}
+          git -C local_db/b7/amf.git cat-file -e 9fc0ac3f7f178136266896ab41c2b5206af19943^{commit}
+      - name: Native PostgreSQL and process-level B7 acceptance
+        env:
+          AGENT_RUN_B7_FREE5GC_REPO: local_db/b7/free5gc.git
+          AGENT_RUN_B7_AMF_REPO: local_db/b7/amf.git
+        run: python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
+      - name: Container B7 acceptance with the same official sources
+        shell: bash
+        env:
+          AGENT_RUN_B7_IMAGE: b7-agent:${{ github.sha }}
+          AGENT_RUN_B7_FREE5GC_REPO: /src/local_db/b7/free5gc.git
+          AGENT_RUN_B7_AMF_REPO: /src/local_db/b7/amf.git
+        run: |
+          docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$AGENT_RUN_B7_IMAGE" .
+          python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
+      - name: Show MCP diagnostics on failure
+        if: failure()
+        run: cat "$RUNNER_TEMP/b7-mcp.log" 2>/dev/null || true
+
   test-image:
     name: Agent container smoke
     needs: [regression, postgres-intake]
