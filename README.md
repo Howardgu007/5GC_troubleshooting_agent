@@ -283,6 +283,65 @@ containers, the same official MCP service and pinned source objects. The image
 includes the optional Run API dependencies. The container path uses Linux host
 networking in the CI runner and mounts the checkout read-only as `/src`.
 
+### Verify caller identity and grant access to a case
+
+Use the protected API factory for callers that authenticate with a bearer
+token. Stop the previous Run API and Worker processes before applying
+migration 005, then start them from the upgraded checkout. Use the same
+runtime, worker and reviewer roles from the local example above. Grant each
+caller the minimum role they need for each case:
+
+| Role | Read the Run, evidence and reports | Submit a Run | Withdraw evidence |
+| --- | --- | --- | --- |
+| `viewer` | Yes | No | No |
+| `operator` | Yes | Yes | No |
+| `reviewer` | Yes | No | Yes |
+
+```bash
+python -m free5gc_agent.run_service.admin grant-case \
+  --tenant demo --case-id AMF-DEMO-001 --actor investigator-1 --role operator
+python -m free5gc_agent.run_service.admin grant-case \
+  --tenant demo --case-id AMF-DEMO-001 --actor reviewer-1 --role reviewer
+```
+
+The actor is the token subject. The issuer must be trusted to assert
+`tenant_id`. Set the values below for the issuer and key that actually issue
+your test access tokens. The API requires a signed RS256 access token with
+`typ=at+jwt`, the configured `kid`, and claims `iss`, `aud`, `exp`, `sub`
+and `tenant_id`. The API verifies `nbf` when present.
+
+```bash
+export AGENT_RUN_TOKEN_ISSUER=https://issuer.example.org
+export AGENT_RUN_TOKEN_AUDIENCE=5gc-run-api
+export AGENT_RUN_TOKEN_KEY_ID=run-key-1
+export AGENT_RUN_TOKEN_PUBLIC_KEY=/absolute/path/to/run-api-public-key.pem
+python -m uvicorn free5gc_agent.run_service.api:protected_from_environment \
+  --factory --host 127.0.0.1 --port 8080 --no-access-log
+```
+
+Send `Authorization: Bearer <access-token>` with each request. Missing or
+invalid credentials return `401`. An authenticated caller gets `404` for an
+inaccessible case or resource and `403` if they may read the case but cannot
+take the requested action. Evidence withdrawal also requires the configured
+reviewer database role. Use `revoke-case` with the same arguments to remove
+one role. Later requests check the new permissions, including historical
+report reads and idempotent retries. The protected API logs the route
+template, result and generated `X-Request-ID`.
+
+Run intake keys on the protected API are scoped to the tenant, case and caller.
+The existing loopback demo continues to use its previous keys. Reconcile
+pending demo requests before switching the client to the protected API, then
+use new keys there. Previously stored Run IDs remain valid after a case grant.
+
+To repeat Stage C acceptance, install `.[run]` and `httpx`, and point
+`AGENT_RUN_TEST_DSN` at an isolated PostgreSQL 17 instance. The test account
+must be able to create disposable databases and roles. The test starts an
+independent protected HTTP process using a generated test key.
+
+```bash
+python -B -m unittest discover -s tests_integration -p test_run_access.py -v
+```
+
 ### Run a case with or without an AMF attachment
 
 ```bash

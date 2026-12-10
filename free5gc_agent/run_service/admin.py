@@ -10,8 +10,9 @@ from pydantic import TypeAdapter
 
 from ..case_input import LOG_ORIGINS, read_case
 from ..registration import load_registration_trace
+from .access import CASE_ROLES, CaseNotVisibleError, change_case_grant
 from .migrate import migrate
-from .models import Identity, Revision
+from .models import Identity, Name, Revision
 from .store import InputRevisionConflictError, register_case_input
 
 
@@ -29,6 +30,12 @@ def main() -> int:
     register.add_argument("--input-revision", required=True)
     register.add_argument("--log", type=Path)
     register.add_argument("--log-origin", choices=LOG_ORIGINS)
+    for action in ("grant-case", "revoke-case"):
+        grant = commands.add_parser(action)
+        grant.add_argument("--tenant", required=True)
+        grant.add_argument("--case-id", required=True)
+        grant.add_argument("--actor", required=True, help="Subject receiving or losing the case role.")
+        grant.add_argument("--role", required=True, choices=CASE_ROLES)
     args = parser.parse_args()
     dsn = os.environ.get("AGENT_RUN_ADMIN_DSN")
     if not dsn:
@@ -38,7 +45,7 @@ def main() -> int:
         if args.action == "migrate":
             applied = migrate(dsn, args.runtime_role, args.worker_role, args.reviewer_role)
             print(json.dumps({"applied": applied}))
-        else:
+        elif args.action == "register-case":
             if args.log_origin and args.log is None:
                 parser.error("--log-origin requires --log.")
             identity = Identity(tenant_id=args.tenant, actor_id=args.actor)
@@ -53,8 +60,17 @@ def main() -> int:
                 }
             digest = register_case_input(dsn, identity, case.case_id, revision, payload)
             print(json.dumps({"case_id": case.case_id, "input_revision": revision, "input_sha256": digest}))
+        else:
+            identity = Identity(tenant_id=args.tenant, actor_id=args.actor)
+            case_id = TypeAdapter(Name).validate_python(args.case_id)
+            changed = change_case_grant(
+                dsn, identity, case_id, args.role, grant=args.action == "grant-case",
+            )
+            print(json.dumps({"case_id": case_id, "role": args.role, "changed": changed}))
     except InputRevisionConflictError:
         parser.error("Input revision already refers to different content. Choose a new revision.")
+    except CaseNotVisibleError:
+        parser.error("Case not found in the configured tenant.")
     except psycopg.Error as exc:
         parser.exit(1, f"Database command failed ({type(exc).__name__}).\n")
     except (OSError, ValueError) as exc:
