@@ -1,4 +1,4 @@
-"""Execute one deterministic case or log step per leased Run task."""
+"""Prepare cases and collect evidence in leased, restartable Run steps."""
 
 import argparse
 import json
@@ -11,9 +11,13 @@ import psycopg
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from ..case_input import CaseInput
-from ..registration import load_registration_trace
+from ..registration import RegistrationTrace, load_registration_trace
+from ..spec_mcp import endpoint
+from .evidence_collection import (
+    Collection, EvidenceSources, collect_history, collect_source, collect_spec, from_log, log_assessment,
+)
 from .models import WORKFLOW_REVISION, Name, sha256_json
-from .worker_store import Claim, LostLeaseError, WorkerStore
+from .worker_store import PREPARATION_STEPS, Claim, LostLeaseError, WorkerStore
 
 
 class InputError(Exception):
@@ -38,7 +42,7 @@ class RegisteredInput(BaseModel):
     log: LogInput | None
 
 
-def inspect_step(claim: Claim) -> dict:
+def _registered_input(claim: Claim) -> RegisteredInput:
     if claim.workflow_revision != WORKFLOW_REVISION:
         raise InputError("unsupported_workflow_revision")
     if sha256_json(claim.payload) != claim.input_sha256:
@@ -49,21 +53,30 @@ def inspect_step(claim: Claim) -> dict:
         raise InputError("invalid_case_input") from exc
     if registered.case.case_id != claim.case_id or (registered.log and not registered.log.path.is_absolute()):
         raise InputError("invalid_case_input")
-    if claim.step_index == 0:
-        return {"case_id": claim.case_id, "input_sha256": claim.input_sha256,
-                "input_revision": claim.input_revision, "spec_version": claim.spec_version,
-                "log_attached": registered.log is not None}
+    return registered
 
-    if registered.log is None:
-        return {"log_status": "not_attached"}
+
+def _read_log(log: LogInput) -> RegistrationTrace:
     try:
-        trace = load_registration_trace(registered.log.path)
+        trace = load_registration_trace(log.path)
     except OSError as exc:
         raise InputError("registered_log_unavailable", retryable=True) from exc
     except ValueError as exc:
         raise InputError("invalid_registered_log") from exc
-    if trace.sha256 != registered.log.sha256:
+    if trace.sha256 != log.sha256:
         raise InputError("registered_log_changed")
+    return trace
+
+
+def inspect_step(claim: Claim) -> dict:
+    registered = _registered_input(claim)
+    if claim.step_index == 0:
+        return {"case_id": claim.case_id, "input_sha256": claim.input_sha256,
+                "input_revision": claim.input_revision, "spec_version": claim.spec_version,
+                "log_attached": registered.log is not None}
+    if registered.log is None:
+        return {"log_status": "not_attached"}
+    trace = _read_log(registered.log)
     return {
         "log_status": "parsed",
         "log_sha256": trace.sha256,
@@ -73,18 +86,39 @@ def inspect_step(claim: Claim) -> dict:
     }
 
 
-def run_once(store: WorkerStore) -> dict | None:
+def collect_step(claim: Claim, sources: EvidenceSources) -> Collection:
+    registered = _registered_input(claim)
+    if claim.step_name == "record_log_evidence":
+        log = registered.log
+        if log is None:
+            return Collection("not_attached")
+        return from_log(_read_log(log), registered.case, claim.input_revision, log.origin)
+    if claim.step_name == "collect_spec_evidence":
+        return collect_spec(sources, claim.spec_version)
+    assessment = log_assessment(claim.log_preparation)
+    if claim.step_name == "collect_source_evidence":
+        return collect_source(sources, registered.case, assessment)
+    return collect_history(sources, registered.case, assessment)
+
+
+def run_once(store: WorkerStore, sources: EvidenceSources | None = None) -> dict | None:
     claim = store.claim()
     if claim is None:
         return None
     try:
         try:
-            output = inspect_step(claim)
+            records = ()
+            if claim.step_index < len(PREPARATION_STEPS):
+                output = inspect_step(claim)
+            else:
+                collection = collect_step(claim, sources or EvidenceSources())
+                records = collection.records
+                output = {"source_status": collection.status}
         except InputError as exc:
             store.fail(claim, exc.code, retryable=exc.retryable)
             outcome = exc.code
         else:
-            store.complete(claim, output)
+            store.complete(claim, output, records)
             outcome = "completed"
     except LostLeaseError:
         outcome = "lease_lost"
@@ -106,14 +140,26 @@ def main() -> int:
             max_attempts=int(os.environ.get("AGENT_RUN_MAX_ATTEMPTS", "3")),
             retry_seconds=int(os.environ.get("AGENT_RUN_RETRY_SECONDS", "5")),
         )
+        spec_url = os.environ.get("AGENT_RUN_MCP_URL")
+        free5gc_repo = os.environ.get("AGENT_RUN_FREE5GC_REPO")
+        amf_repo = os.environ.get("AGENT_RUN_AMF_REPO")
+        history_cases = os.environ.get("AGENT_RUN_HISTORY_CASES")
+        if bool(free5gc_repo) != bool(amf_repo):
+            parser.error("Set AGENT_RUN_FREE5GC_REPO and AGENT_RUN_AMF_REPO together.")
+        sources = EvidenceSources(
+            endpoint(spec_url) if spec_url else None,
+            Path(free5gc_repo) if free5gc_repo else None,
+            Path(amf_repo) if amf_repo else None,
+            Path(history_cases) if history_cases else None,
+        )
     except KeyError as exc:
         parser.error(f"Set {exc.args[0]} for the Worker.")
-    except ValueError as exc:
+    except (ValueError, argparse.ArgumentTypeError) as exc:
         parser.error(str(exc))
 
     try:
         while True:
-            result = run_once(store)
+            result = run_once(store, sources)
             if result is not None:
                 print(json.dumps(result), flush=True)
             if args.once:

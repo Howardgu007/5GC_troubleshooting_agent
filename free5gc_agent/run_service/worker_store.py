@@ -1,15 +1,18 @@
 """Claim and commit one investigation step using a short PostgreSQL lease."""
 
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 import psycopg
 from psycopg import IsolationLevel
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .evidence import EVIDENCE_STEPS, EvidenceDraft
+from .models import sha256_json
 
-STEPS = ("validate_case_input", "parse_registration_log")
+PREPARATION_STEPS = ("validate_case_input", "parse_registration_log")
+STEPS = (*PREPARATION_STEPS, *EVIDENCE_STEPS)
 
 
 class LostLeaseError(Exception):
@@ -28,6 +31,7 @@ class Claim:
     lease_epoch: int
     attempts: int
     payload: dict
+    log_preparation: dict | None = None
 
     @property
     def step_name(self) -> str:
@@ -95,7 +99,16 @@ class WorkerStore:
                 FROM agent_runs.case_inputs
                 WHERE tenant_id = %s AND case_id = %s AND input_revision = %s
             """, (self.tenant_id, run["case_id"], run["input_revision"])).fetchone()
-            return Claim(**run, **leased, **source)
+            preparation = None
+            if run["step_index"] >= len(PREPARATION_STEPS):
+                row = conn.execute("""
+                    SELECT output FROM agent_runs.run_steps
+                    WHERE tenant_id = %s AND run_id = %s AND step_name = 'parse_registration_log'
+                        AND step_index = 1
+                """, params).fetchone()
+                if row is not None:
+                    preparation = row["output"]
+            return Claim(**run, **leased, **source, log_preparation=preparation)
 
     def _release(self, conn, claim: Claim, *, finished: bool, delay_seconds: int, attempts: int) -> None:
         updated = conn.execute("""
@@ -114,21 +127,47 @@ class WorkerStore:
         if updated is None:
             raise LostLeaseError
 
-    def complete(self, claim: Claim, output: dict) -> None:
+    def complete(self, claim: Claim, output: dict, records: tuple[EvidenceDraft, ...] = ()) -> None:
         next_step = claim.step_index + 1
         finished = next_step == len(STEPS)
+        if any(record.domain != EVIDENCE_STEPS.get(claim.step_name) for record in records):
+            raise ValueError("Evidence does not belong to the claimed step.")
+        status = "queued"
+        if finished:
+            status = "awaiting_audit"
+        elif next_step == len(PREPARATION_STEPS):
+            status = "awaiting_evidence"
         with psycopg.connect(self.dsn, connect_timeout=3) as conn:
             self._release(conn, claim, finished=finished, delay_seconds=0, attempts=0)
             conn.execute("""
                 INSERT INTO agent_runs.run_steps (tenant_id, run_id, step_index, step_name, lease_epoch, output)
                 VALUES (%s, %s, %s, %s, %s, %s)
             """, (self.tenant_id, claim.run_id, claim.step_index, claim.step_name, claim.lease_epoch, Jsonb(output)))
+            for record in records:
+                locator_sha256 = sha256_json(record.locator)
+                key = sha256_json({
+                    "tenant": self.tenant_id, "case": claim.case_id, "run": str(claim.run_id),
+                    "step": claim.step_index, "domain": record.domain,
+                    "locator": locator_sha256, "content": record.content_sha256,
+                })
+                evidence_id = uuid5(NAMESPACE_URL, f"urn:5gca:run-evidence:v1:{key}")
+                conn.execute("""
+                    INSERT INTO agent_runs.run_evidence (
+                        tenant_id, case_id, run_id, step_index, evidence_id, domain,
+                        locator, locator_sha256, content_sha256, details
+                    )
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (tenant_id, run_id, step_index, domain, locator_sha256, content_sha256) DO NOTHING
+                """, (
+                    self.tenant_id, claim.case_id, claim.run_id, claim.step_index, evidence_id, record.domain,
+                    Jsonb(record.locator), locator_sha256, record.content_sha256, Jsonb(record.details),
+                ))
             updated = conn.execute("""
                 UPDATE agent_runs.runs
                 SET status = %s, checkpoint_step = %s, last_error = NULL
                 WHERE tenant_id = %s AND run_id = %s AND checkpoint_step = %s
             """, (
-                "awaiting_evidence" if finished else "queued", next_step,
+                status, next_step,
                 self.tenant_id, claim.run_id, claim.step_index,
             ))
             if updated.rowcount != 1:

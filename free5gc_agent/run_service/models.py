@@ -39,7 +39,10 @@ class Run(BaseModel):
     input_revision: Revision
     spec_version: SpecVersion
     workflow_revision: Revision
-    status: Literal["queued", "running", "retry_wait", "awaiting_evidence", "succeeded", "failed", "needs_review"]
+    status: Literal[
+        "queued", "running", "retry_wait", "awaiting_evidence", "awaiting_audit",
+        "succeeded", "failed", "needs_review",
+    ]
     created_at: datetime
     checkpoint_step: int
     last_error: str | None

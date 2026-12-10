@@ -6,9 +6,12 @@ import os
 import secrets
 import subprocess
 import sys
+import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
@@ -16,7 +19,9 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
+from free5gc_agent.code_evidence import HANDLER, SYNC_BRANCH, SYNC_LOG
 from free5gc_agent.run_service.api import create_app
+from free5gc_agent.run_service.evidence_collection import EvidenceSources
 from free5gc_agent.run_service.migrate import migrate
 from free5gc_agent.run_service.models import Identity, Run, RunRequest
 from free5gc_agent.run_service.store import (
@@ -24,8 +29,9 @@ from free5gc_agent.run_service.store import (
     RunStore,
     register_case_input,
 )
-from free5gc_agent.run_service.worker import inspect_step, run_once
+from free5gc_agent.run_service.worker import collect_step, inspect_step, run_once
 from free5gc_agent.run_service.worker_store import LostLeaseError, WorkerStore
+from free5gc_agent.spec_mcp import ClauseEvidence, SpecLookup
 
 
 CASE_PATH = Path(__file__).resolve().parents[1] / "examples" / "amf-registration-case.json"
@@ -269,7 +275,7 @@ os._exit(38)
         self.assertEqual(steps[-1][-1]["assessment"]["nas_5gmm_cause"]["cause"], "synchronization_failure")
         complete = self.store.get(self.identity.tenant_id, run.run_id)
         self.assertEqual((complete.status, complete.checkpoint_step), ("awaiting_evidence", 2))
-        self.assertIsNone(self._worker().claim())
+        self.assertEqual(self._worker().claim().step_name, "record_log_evidence")
 
     def test_expired_worker_cannot_release_or_commit_a_newer_lease(self):
         run = self._queued_run()
@@ -336,7 +342,8 @@ os._exit(38)
     def test_queue_capacity_serializes_new_requests_but_allows_replay(self):
         with psycopg.connect(self.admin_dsn) as conn:
             active = conn.execute("""
-                SELECT count(*) FROM agent_runs.runs WHERE status IN ('queued', 'running', 'retry_wait')
+                SELECT count(*) FROM agent_runs.runs
+                WHERE status IN ('queued', 'running', 'retry_wait', 'awaiting_evidence')
             """).fetchone()[0]
         self.store = RunStore(self.runtime_dsn, queue_limit=active + 1)
 
@@ -363,3 +370,131 @@ os._exit(38)
                     "UPDATE agent_runs.runs SET checkpoint_step = 1 WHERE tenant_id = %s AND run_id = %s",
                     (self.identity.tenant_id, run.run_id),
                 )
+
+    def _evidence_run(self, case=None) -> Run:
+        path = CASE_PATH.with_name("amf-registration-sync-failure.log")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        case = case or INPUT["case"]
+        payload = {"case": case, "log": {"path": str(path), "sha256": digest, "origin": "synthetic"}}
+        register_case_input(self.admin_dsn, self.identity, case["case_id"], "ledger-v1", payload)
+        run, created = self.store.submit(
+            self.identity, "evidence-run",
+            RunRequest.model_validate({**REQUEST, "case_id": case["case_id"], "input_revision": "ledger-v1"}),
+            "registration-v1",
+        )
+        self.assertTrue(created)
+        return run
+
+    def _pinned_case(self) -> tuple[dict, Path, Path]:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        hooks = root / "empty-hooks"
+        hooks.mkdir()
+        free5gc_repo, amf_repo = root / "free5gc", root / "amf"
+
+        def git(repo, *command):
+            return subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=Ledger fixture",
+                 "-c", "user.email=fixture@example.invalid", "-c", f"core.hooksPath={hooks}", *command],
+                capture_output=True, text=True, check=True, timeout=10,
+            ).stdout.strip()
+
+        for repo in (free5gc_repo, amf_repo):
+            repo.mkdir()
+            git(repo, "init", "--quiet", "--object-format=sha1")
+        handler = amf_repo / HANDLER
+        handler.parent.mkdir(parents=True)
+        handler.write_text(f"package gmm\n\ncase ie.{SYNC_BRANCH}:\n    {SYNC_LOG}\n", encoding="utf-8")
+        git(amf_repo, "add", "--", HANDLER)
+        git(amf_repo, "commit", "--quiet", "-m", "Synthetic evidence anchor")
+        amf_commit = git(amf_repo, "rev-parse", "HEAD")
+        git(free5gc_repo, "update-index", "--add", "--cacheinfo", f"160000,{amf_commit},NFs/amf")
+        git(free5gc_repo, "commit", "--quiet", "-m", "Synthetic AMF gitlink")
+        runtime = {
+            "implementation": "free5gc", "amf_commit": amf_commit, "free5gc_commit": git(free5gc_repo, "rev-parse", "HEAD"),
+        }
+        return {**INPUT["case"], "runtime": runtime}, free5gc_repo, amf_repo
+
+    @staticmethod
+    def _spec(version="17.15.0") -> SpecLookup:
+        return SpecLookup("found", ClauseEvidence(
+            spec_id="23.502", release=17, version=version, clause="4.2.2.2.2",
+            title="General Registration", excerpt="Synthetic clause text not returned by the Run API.",
+            source_url="https://www.3gpp.org/ftp/Specs/archive/23_series/23.502/23502-hf0.zip",
+            document="23502-hf0.docx", document_sha256="a" * 64,
+        ))
+
+    def test_four_sources_are_bound_to_a_run_and_read_by_evidence_id(self):
+        case, free5gc_repo, amf_repo = self._pinned_case()
+        run = self._evidence_run(case)
+        worker = self._worker()
+        sources = EvidenceSources(
+            "http://spec.fixture/mcp", free5gc_repo, amf_repo, CASE_PATH.with_name("public-fault-cases.jsonl"),
+        )
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec()) as spec:
+            outcomes = [run_once(worker, sources) for _ in range(6)]
+            spec.assert_awaited_once_with(sources.mcp_url, "17.15.0")
+        self.assertTrue(all(outcome["outcome"] == "completed" for outcome in outcomes))
+        self.assertIsNone(worker.claim())
+        with self.client() as client:
+            final = client.get(f"/v1/runs/{run.run_id}").json()
+            self.assertEqual((final["status"], final["checkpoint_step"]), ("awaiting_audit", 6))
+            url = f"/v1/runs/{run.run_id}/evidence"
+            result = client.get(url)
+            self.assertEqual(result.status_code, 200, result.text)
+            ledger = result.json()
+            self.assertEqual(ledger["source_status"], dict.fromkeys(("log", "spec", "source", "history"), "found"))
+            by_domain = {item["domain"]: item for item in ledger["items"]}
+            self.assertEqual(set(by_domain), {"log", "spec", "source", "history"})
+            self.assertIn(4, by_domain["log"]["locator"]["lines"])
+            self.assertEqual(by_domain["spec"]["locator"]["version"], "17.15.0")
+            self.assertEqual(by_domain["source"]["locator"]["commit"], case["runtime"]["amf_commit"])
+            self.assertEqual(by_domain["history"]["locator"]["corpus_sha256"],
+                             hashlib.sha256(sources.history_cases.read_bytes()).hexdigest())
+            self.assertNotIn("Synthetic clause text", result.text)
+            self.assertNotIn("AMF_UE_NGAP_ID", result.text)
+            evidence_id = by_domain["spec"]["evidence_id"]
+            self.assertEqual(client.get(f"{url}/{evidence_id}").json(), by_domain["spec"])
+            other_run = self._queued_run("other-run")
+            self.assertEqual(client.get(f"/v1/runs/{other_run.run_id}/evidence/{evidence_id}").status_code, 404)
+        other = Identity(tenant_id=uuid4().hex, actor_id="other")
+        with self.client(other) as client:
+            self.assertEqual(client.get(url).status_code, 404)
+            self.assertEqual(client.get(f"{url}/{evidence_id}").status_code, 404)
+
+    def test_wrong_spec_version_and_unconfigured_sources_leave_explicit_gaps(self):
+        run = self._evidence_run()
+        worker = self._worker()
+        sources = EvidenceSources(mcp_url="http://spec.fixture/mcp")
+        with patch("free5gc_agent.run_service.evidence_collection._query_spec", return_value=self._spec("17.16.0")):
+            for _ in range(6):
+                run_once(worker, sources)
+        ledger = self.store.list_evidence(self.identity.tenant_id, run.run_id)
+        self.assertEqual(ledger.source_status, {
+            "log": "found", "spec": "version_mismatch", "source": "not_configured", "history": "not_configured",
+        })
+        self.assertEqual([item.domain for item in ledger.items], ["log"])
+        self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).status, "awaiting_audit")
+
+    def test_evidence_commit_is_atomic_and_duplicate_references_are_deduplicated(self):
+        run = self._evidence_run()
+        worker = self._worker()
+        self.assertEqual(run_once(worker)["step"], "validate_case_input")
+        self.assertEqual(run_once(worker)["step"], "parse_registration_log")
+        claim = worker.claim()
+        collection = collect_step(claim, EvidenceSources())
+        output = {"source_status": collection.status}
+        foreign_case = {**INPUT, "case": {**INPUT["case"], "case_id": "another-case"}}
+        register_case_input(self.admin_dsn, self.identity, "another-case", "v1", foreign_case)
+        with self.assertRaises(psycopg.errors.ForeignKeyViolation):
+            worker.complete(replace(claim, case_id="another-case"), output, collection.records)
+        self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).checkpoint_step, 2)
+        self.assertEqual(self.store.list_evidence(self.identity.tenant_id, run.run_id).items, [])
+        self.assertEqual(len(self._step_outputs(run)), 2)
+
+        worker.complete(claim, output, collection.records * 2)
+        with self.assertRaises(LostLeaseError):
+            worker.complete(claim, output, collection.records)
+        ledger = self.store.list_evidence(self.identity.tenant_id, run.run_id)
+        self.assertEqual(len(ledger.items), 1)
+        self.assertEqual(ledger.items[0].domain, "log")
+        self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).checkpoint_step, 3)

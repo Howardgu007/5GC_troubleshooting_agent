@@ -9,6 +9,7 @@ from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter
 
+from .evidence import Evidence, EvidenceList
 from .models import WORKFLOW_REVISION, IdempotencyKey, Identity, Revision, Run, RunRequest
 from .store import IdempotencyConflictError, InputNotFoundError, QueueFullError, RunStore
 
@@ -44,6 +45,20 @@ def create_app(store: RunStore, identity: Identity, workflow_revision: str = WOR
         if run is None:
             raise HTTPException(404, "Run not found.")
         return run
+
+    @app.get("/v1/runs/{run_id}/evidence")
+    def list_evidence(run_id: UUID) -> EvidenceList:
+        details = store.list_evidence(identity.tenant_id, run_id)
+        if details is None:
+            raise HTTPException(404, "Run not found.")
+        return details
+
+    @app.get("/v1/runs/{run_id}/evidence/{evidence_id}")
+    def get_evidence(run_id: UUID, evidence_id: UUID) -> Evidence:
+        item = store.get_evidence(identity.tenant_id, run_id, evidence_id)
+        if item is None:
+            raise HTTPException(404, "Evidence not found.")
+        return item
 
     return app
 

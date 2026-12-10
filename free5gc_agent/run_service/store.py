@@ -7,6 +7,7 @@ from psycopg import IsolationLevel
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .evidence import EVIDENCE_STEPS, Evidence, EvidenceList
 from .models import Identity, Run, RunRequest, sha256_json
 
 
@@ -96,6 +97,38 @@ class RunStore:
             """, (tenant_id, run_id)).fetchone()
         return Run.model_validate(row) if row is not None else None
 
+    def list_evidence(self, tenant_id: str, run_id: UUID) -> EvidenceList | None:
+        params = (tenant_id, run_id)
+        with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
+            conn.isolation_level = IsolationLevel.REPEATABLE_READ
+            visible = conn.execute("""
+                SELECT 1 FROM agent_runs.runs WHERE tenant_id = %s AND run_id = %s
+            """, params).fetchone()
+            if visible is None:
+                return None
+            records = conn.execute("""
+                SELECT evidence_id, domain, step_index, locator, content_sha256, details, created_at
+                FROM agent_runs.run_evidence WHERE tenant_id = %s AND run_id = %s
+                ORDER BY step_index, evidence_id
+            """, params).fetchall()
+            steps = conn.execute("""
+                SELECT step_name, output->>'source_status' AS status
+                FROM agent_runs.run_steps WHERE tenant_id = %s AND run_id = %s
+            """, params)
+            return EvidenceList(
+                items=[Evidence.model_validate(record) for record in records],
+                source_status={EVIDENCE_STEPS[s["step_name"]]: s["status"] for s in steps
+                               if s["step_name"] in EVIDENCE_STEPS and s["status"] is not None},
+            )
+
+    def get_evidence(self, tenant_id: str, run_id: UUID, evidence_id: UUID) -> Evidence | None:
+        with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
+            row = conn.execute("""
+                SELECT evidence_id, domain, step_index, locator, content_sha256, details, created_at
+                FROM agent_runs.run_evidence WHERE tenant_id = %s AND run_id = %s AND evidence_id = %s
+            """, (tenant_id, run_id, evidence_id)).fetchone()
+        return Evidence.model_validate(row) if row is not None else None
+
     def submit(
         self, identity: Identity, key: str, request: RunRequest, workflow_revision: str,
     ) -> tuple[Run, bool]:
@@ -131,7 +164,7 @@ class RunStore:
             conn.execute("SELECT pg_advisory_xact_lock(1965937488, 2)")
             active = conn.execute("""
                 SELECT count(*) AS count FROM agent_runs.runs
-                WHERE status IN ('queued', 'running', 'retry_wait')
+                WHERE status IN ('queued', 'running', 'retry_wait', 'awaiting_evidence')
             """).fetchone()
             if active["count"] >= self.queue_limit:
                 raise QueueFullError
