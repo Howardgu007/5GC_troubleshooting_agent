@@ -2,6 +2,10 @@
 !pyproject.toml
 !free5gc_agent/
 !free5gc_agent/*.py
+!free5gc_agent/run_service/
+!free5gc_agent/run_service/*.py
+!free5gc_agent/run_service/migrations/
+!free5gc_agent/run_service/migrations/*.sql
 !examples/
 !examples/amf-registration-case.json
 !examples/amf-registration-auth-failure.log

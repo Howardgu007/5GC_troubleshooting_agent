@@ -34,9 +34,39 @@ jobs:
       - name: Replay frozen historical queries
         run: python -B rag-eval/eval_history_cases.py
 
+  postgres-intake:
+    name: PostgreSQL Run intake
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agent_run_test
+          POSTGRES_USER: ci_admin
+          POSTGRES_PASSWORD: ci_postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_admin -d agent_run_test"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Install the private Run API and HTTP test client
+        run: python -m pip install '.[run]' httpx
+      - name: Test Run admission, isolation and rollback
+        env:
+          AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_run_test
+        run: python -B -m unittest discover -s tests_integration -v
+
   test-image:
     name: Agent container smoke
-    needs: regression
+    needs: [regression, postgres-intake]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
