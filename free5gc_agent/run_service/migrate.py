@@ -42,6 +42,7 @@ def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list
         role = sql.Identifier(runtime_role)
         conn.execute(sql.SQL("GRANT USAGE ON SCHEMA agent_runs TO {}").format(role))
         conn.execute(sql.SQL("GRANT SELECT ON agent_runs.case_inputs TO {}").format(role))
+        conn.execute(sql.SQL("GRANT SELECT ON agent_runs.run_steps, agent_runs.run_evidence TO {}").format(role))
         conn.execute(sql.SQL("""
             GRANT SELECT, INSERT ON agent_runs.runs, agent_runs.run_tasks,
                 agent_runs.idempotency_keys TO {}
@@ -59,5 +60,5 @@ def migrate(dsn: str, runtime_role: str, worker_role: str | None = None) -> list
                 GRANT UPDATE (available_at, lease_until, finished_at, lease_epoch, attempts)
                 ON agent_runs.run_tasks TO {}
             """).format(worker))
-            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.run_steps TO {}").format(worker))
+            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.run_steps, agent_runs.run_evidence TO {}").format(worker))
     return applied

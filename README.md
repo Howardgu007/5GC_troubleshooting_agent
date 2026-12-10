@@ -141,14 +141,15 @@ With the official V17.15.0 baseline indexed, check `mcp.status=found` and the
 fixed clause in `normative_evidence`. Exit 2 is expected for the JSON partial
 report without a model.
 
-### Persist and prepare a Run in the local test API
+### Persist a Run and collect evidence in the local test API
 
 The optional Run service registers a fixed case input in PostgreSQL and stores
 the submitted Run and its initial task together. The Worker validates the
-registered input and parses its pinned AMF log in two recoverable steps.
-After both steps, the Run reaches `awaiting_evidence`. The investigation and
-audit examples below use the existing CLI. The API binds to loopback in this
-example and uses the tenant and actor from deployment configuration.
+registered input and parses its pinned AMF log in two recoverable preparation
+steps. It then collects four source domains in separate steps and leaves the
+Run at `awaiting_audit`. The independent report audit below uses the existing
+CLI. The API binds to loopback in this example and uses the tenant and actor
+from deployment configuration.
 
 Install the optional service dependencies. The Docker commands create a
 separate PostgreSQL 17 test database with a named volume and loopback port.
@@ -180,8 +181,10 @@ python -m uvicorn free5gc_agent.run_service.api:from_environment --factory --hos
 ```
 
 Wait for PostgreSQL to accept connections before creating the roles.
-For a Stage B1–B3 database, create the Worker role and rerun the migration
-command before starting the API and Worker from this checkout.
+For an existing Run database, stop earlier Worker processes, then rerun the
+migration command before starting the API and Worker from this checkout.
+Migration 003 reopens `registration-v1` Runs previously paused at
+`awaiting_evidence`, keeping their committed preparation checkpoints.
 
 ```bash
 curl -i http://127.0.0.1:8080/v1/runs \
@@ -196,20 +199,33 @@ same Run ID. Changing the request with that key returns `409`. The RAG
 specification is explicitly pinned at submission. For attached logs, register
 the fixture from a path that will remain available to the investigation worker.
 
-Run the Worker in another shell with access to that same log path:
+Run the Worker in another shell with access to that same log path. For a
+four-domain replay, start the pinned 3GPP service and use the Git fixtures
+from [the source evidence example](#add-commit-pinned-amf-source-evidence):
 
 ```bash
 export AGENT_RUN_WORKER_DSN=postgresql://agent_worker:local-worker@127.0.0.1:15432/agent_runs
 export AGENT_RUN_TENANT_ID=demo
-python -m free5gc_agent.run_service.worker --once
-python -m free5gc_agent.run_service.worker --once
+export AGENT_RUN_MCP_URL=http://127.0.0.1:8765/mcp
+export AGENT_RUN_FREE5GC_REPO=local_db/code-demo/free5gc.git
+export AGENT_RUN_AMF_REPO=local_db/code-demo/amf.git
+export AGENT_RUN_HISTORY_CASES=examples/public-fault-cases.jsonl
+python -m free5gc_agent.run_service.worker
 ```
 
-Each invocation handles one step. Use the API's Run URL to check for
-`checkpoint_step: 2` and `status: awaiting_evidence`. Omit `--once` to poll
-the queue continuously. A Worker that exits before checkpoint commit leaves
-the task recoverable after its lease expires. A commit advances the
-checkpoint and allows another Worker to claim the next step immediately.
+Use the API's Run URL to check for `checkpoint_step: 6` and
+`status: awaiting_audit`. GET `/v1/runs/{run_id}/evidence` returns the scoped
+references and a status for each processed source. GET
+`/v1/runs/{run_id}/evidence/{evidence_id}` reads a single reference by ID.
+Evidence records contain structured locators, content hashes and selected
+structured details. A missing source or mismatched 3GPP version appears in
+`source_status`. An unconfigured optional source is recorded as
+`not_configured`.
+
+Use `--once` to process one claimed step. Each successful collection stores
+its evidence and checkpoint in one transaction. A Worker that exits before
+commit leaves the task recoverable after its lease expires. A committed
+checkpoint lets another Worker pick up the next step immediately.
 
 The default lease is 30 seconds, with up to 3 attempts per step and a
 5-second retry delay. Set `AGENT_RUN_LEASE_SECONDS`, `AGENT_RUN_MAX_ATTEMPTS`
