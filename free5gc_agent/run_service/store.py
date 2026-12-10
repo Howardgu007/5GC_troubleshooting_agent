@@ -22,9 +22,13 @@ class IdempotencyConflictError(Exception):
     pass
 
 
+class QueueFullError(Exception):
+    pass
+
+
 _RUN_COLUMNS = """
     r.run_id, r.case_id, r.input_revision, r.spec_version,
-    r.workflow_revision, r.status, r.created_at
+    r.workflow_revision, r.status, r.created_at, r.checkpoint_step, r.last_error
 """
 
 
@@ -77,8 +81,12 @@ def _replay(existing: dict, request: RunRequest) -> tuple[Run, bool]:
 
 
 class RunStore:
-    def __init__(self, dsn: str):
+    def __init__(self, dsn: str, *, queue_limit: int = 100, run_timeout_seconds: int = 900):
+        if not (1 <= queue_limit <= 10000 and 1 <= run_timeout_seconds <= 86400):
+            raise ValueError("Set a queue limit of 1–10000 and a Run timeout of 1–86400 seconds.")
         self.dsn = dsn
+        self.queue_limit = queue_limit
+        self.run_timeout_seconds = run_timeout_seconds
 
     def get(self, tenant_id: str, run_id: UUID) -> Run | None:
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
@@ -119,6 +127,15 @@ class RunStore:
                     raise RuntimeError("Committed Run admission could not be read.")
                 return _replay(existing, request)
 
+            # Serialize only admission, so concurrent new Runs cannot exceed capacity.
+            conn.execute("SELECT pg_advisory_xact_lock(1965937488, 2)")
+            active = conn.execute("""
+                SELECT count(*) AS count FROM agent_runs.runs
+                WHERE status IN ('queued', 'running', 'retry_wait')
+            """).fetchone()
+            if active["count"] >= self.queue_limit:
+                raise QueueFullError
+
             row = conn.execute(f"""
                 INSERT INTO agent_runs.runs AS r
                     (tenant_id, run_id, case_id, input_revision, spec_version, workflow_revision, created_by)
@@ -128,5 +145,8 @@ class RunStore:
                 tenant_id, run_id, request.case_id, request.input_revision, request.spec_version,
                 workflow_revision, identity.actor_id,
             )).fetchone()
-            conn.execute("INSERT INTO agent_runs.run_tasks (tenant_id, run_id) VALUES (%s, %s)", (tenant_id, run_id))
+            conn.execute("""
+                INSERT INTO agent_runs.run_tasks (tenant_id, run_id, deadline_at)
+                VALUES (%s, %s, clock_timestamp() + %s * interval '1 second')
+            """, (tenant_id, run_id, self.run_timeout_seconds))
             return Run.model_validate(row), True

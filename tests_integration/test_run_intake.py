@@ -1,8 +1,11 @@
 """Run intake integration tests against an isolated PostgreSQL database."""
 
+import hashlib
 import json
 import os
 import secrets
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,12 +18,14 @@ from psycopg.conninfo import make_conninfo
 
 from free5gc_agent.run_service.api import create_app
 from free5gc_agent.run_service.migrate import migrate
-from free5gc_agent.run_service.models import Identity
+from free5gc_agent.run_service.models import Identity, Run, RunRequest
 from free5gc_agent.run_service.store import (
     InputRevisionConflictError,
     RunStore,
     register_case_input,
 )
+from free5gc_agent.run_service.worker import inspect_step, run_once
+from free5gc_agent.run_service.worker_store import LostLeaseError, WorkerStore
 
 
 CASE_PATH = Path(__file__).resolve().parents[1] / "examples" / "amf-registration-case.json"
@@ -35,19 +40,22 @@ class RunIntakeIntegrationTests(unittest.TestCase):
         if not cls.admin_dsn:
             raise unittest.SkipTest("Set AGENT_RUN_TEST_DSN to an isolated PostgreSQL test database.")
         cls.role = "intake_test_" + uuid4().hex
+        cls.worker_role = "worker_test_" + uuid4().hex
         password = secrets.token_hex(18)
         with psycopg.connect(cls.admin_dsn) as conn:
-            conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
-                sql.Identifier(cls.role), sql.Literal(password),
-            ))
-        cls.addClassCleanup(cls._drop_role)
+            for name in (cls.role, cls.worker_role):
+                conn.execute(sql.SQL("CREATE ROLE {} LOGIN PASSWORD {}").format(
+                    sql.Identifier(name), sql.Literal(password),
+                ))
+                cls.addClassCleanup(cls._drop_role, name)
         cls.runtime_dsn = make_conninfo(cls.admin_dsn, user=cls.role, password=password)
-        migrate(cls.admin_dsn, cls.role)
+        cls.worker_dsn = make_conninfo(cls.admin_dsn, user=cls.worker_role, password=password)
+        migrate(cls.admin_dsn, cls.role, cls.worker_role)
 
     @classmethod
-    def _drop_role(cls):
+    def _drop_role(cls, role):
         with psycopg.connect(cls.admin_dsn) as conn:
-            name = sql.Identifier(cls.role)
+            name = sql.Identifier(role)
             conn.execute(sql.SQL("DROP OWNED BY {}").format(name))
             conn.execute(sql.SQL("DROP ROLE {}").format(name))
 
@@ -162,3 +170,196 @@ class RunIntakeIntegrationTests(unittest.TestCase):
         with psycopg.connect(self.runtime_dsn) as conn:
             with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                 conn.execute("UPDATE agent_runs.case_inputs SET input_sha256 = repeat('0', 64)")
+
+    def _worker(self, **settings):
+        return WorkerStore(self.worker_dsn, self.identity.tenant_id, **settings)
+
+    def _queued_run(self, key="worker-case", revision="v1") -> Run:
+        run, created = self.store.submit(
+            self.identity, key, RunRequest.model_validate({**REQUEST, "input_revision": revision}), "registration-v1",
+        )
+        self.assertTrue(created)
+        return run
+
+    def _step_outputs(self, run: Run) -> list[tuple]:
+        with psycopg.connect(self.admin_dsn) as conn:
+            return conn.execute("""
+                SELECT step_name, lease_epoch, output
+                FROM agent_runs.run_steps
+                WHERE tenant_id = %s AND run_id = %s ORDER BY step_index
+            """, (self.identity.tenant_id, run.run_id)).fetchall()
+
+    def _expire_lease(self, run: Run) -> None:
+        with psycopg.connect(self.admin_dsn) as conn:
+            conn.execute("""
+                UPDATE agent_runs.run_tasks SET lease_until = clock_timestamp() - interval '1 second'
+                WHERE tenant_id = %s AND run_id = %s
+            """, (self.identity.tenant_id, run.run_id))
+
+    def _crash_worker(self, *, before_commit: bool) -> None:
+        # Exit a child process on each side of the actual checkpoint transaction.
+        code = """
+import os
+from free5gc_agent.run_service.worker import inspect_step
+from free5gc_agent.run_service.worker_store import WorkerStore
+
+class CrashBeforeCommit(WorkerStore):
+    def _release(self, conn, claim, **options):
+        super()._release(conn, claim, **options)
+        os._exit(37)
+
+worker = CrashBeforeCommit if os.environ["TEST_EXIT_POINT"] == "before" else WorkerStore
+store = worker(os.environ["TEST_WORKER_DSN"], os.environ["TEST_WORKER_TENANT"])
+claim = store.claim()
+assert claim is not None
+store.complete(claim, inspect_step(claim))
+os._exit(38)
+"""
+        process = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            env={
+                **os.environ,
+                "TEST_WORKER_DSN": self.worker_dsn,
+                "TEST_WORKER_TENANT": self.identity.tenant_id,
+                "TEST_EXIT_POINT": "before" if before_commit else "after",
+            },
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(process.returncode, 37 if before_commit else 38, process.stderr)
+
+    def test_crash_before_commit_replays_the_same_step_after_lease_expiry(self):
+        run = self._queued_run()
+        self._crash_worker(before_commit=True)
+        active = self.store.get(self.identity.tenant_id, run.run_id)
+        self.assertEqual((active.status, active.checkpoint_step), ("running", 0))
+        self.assertEqual(self._step_outputs(run), [])
+        store = self._worker()
+        self.assertIsNone(store.claim())
+
+        self._expire_lease(run)
+        outcome = run_once(store)
+        self.assertEqual(outcome["step"], "validate_case_input")
+        steps = self._step_outputs(run)
+        self.assertEqual([(name, epoch) for name, epoch, _ in steps], [("validate_case_input", 2)])
+        self.assertEqual(self.store.get(self.identity.tenant_id, run.run_id).checkpoint_step, 1)
+
+    def test_crash_after_commit_resumes_at_log_and_keeps_the_first_step(self):
+        path = CASE_PATH.with_name("amf-registration-sync-failure.log")
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        payload = {**INPUT, "log": {"path": str(path), "sha256": digest, "origin": "synthetic"}}
+        register_case_input(self.admin_dsn, self.identity, REQUEST["case_id"], "locked-log", payload)
+        run = self._queued_run(revision="locked-log")
+        self._crash_worker(before_commit=False)
+        active = self.store.get(self.identity.tenant_id, run.run_id)
+        self.assertEqual((active.status, active.checkpoint_step), ("queued", 1))
+
+        cli = subprocess.run(
+            [sys.executable, "-B", "-m", "free5gc_agent.run_service.worker", "--once"],
+            env={**os.environ, "AGENT_RUN_WORKER_DSN": self.worker_dsn, "AGENT_RUN_TENANT_ID": self.identity.tenant_id},
+            capture_output=True, text=True, timeout=15, check=True,
+        )
+        self.assertEqual(json.loads(cli.stdout), {
+            "run_id": str(run.run_id), "step": "parse_registration_log", "outcome": "completed",
+        })
+        steps = self._step_outputs(run)
+        self.assertEqual([(name, epoch) for name, epoch, _ in steps], [
+            ("validate_case_input", 1), ("parse_registration_log", 2),
+        ])
+        self.assertEqual(steps[-1][-1]["log_sha256"], digest)
+        self.assertEqual(steps[-1][-1]["assessment"]["nas_5gmm_cause"]["cause"], "synchronization_failure")
+        complete = self.store.get(self.identity.tenant_id, run.run_id)
+        self.assertEqual((complete.status, complete.checkpoint_step), ("awaiting_evidence", 2))
+        self.assertIsNone(self._worker().claim())
+
+    def test_expired_worker_cannot_release_or_commit_a_newer_lease(self):
+        run = self._queued_run()
+        store = self._worker()
+        previous = store.claim()
+        self._expire_lease(run)
+        current = self._worker().claim()
+        self.assertEqual(current.lease_epoch, previous.lease_epoch + 1)
+        with self.assertRaises(LostLeaseError):
+            store.complete(previous, {"stale": True})
+        with self.assertRaises(LostLeaseError):
+            store.fail(previous, "stale_error", retryable=False)
+        self.assertEqual(self._step_outputs(run), [])
+        store.complete(current, inspect_step(current))
+        self.assertEqual(self._step_outputs(run)[0][1], current.lease_epoch)
+
+    def test_worker_skips_a_queue_row_locked_by_another_transaction(self):
+        first = self._queued_run("locked")
+        other = self._queued_run("unlocked")
+        with psycopg.connect(self.admin_dsn) as conn:
+            conn.execute("""
+                SELECT 1 FROM agent_runs.run_tasks WHERE tenant_id = %s AND run_id = %s FOR UPDATE
+            """, (self.identity.tenant_id, first.run_id))
+            claim = self._worker().claim()
+            self.assertEqual(claim.run_id, other.run_id)
+
+    def test_unavailable_log_retries_then_exhausts_and_expired_run_fails(self):
+        path = CASE_PATH.with_name("worker-log-not-present.txt")
+        payload = {**INPUT, "log": {"path": str(path), "sha256": "0" * 64, "origin": "synthetic"}}
+        register_case_input(self.admin_dsn, self.identity, REQUEST["case_id"], "missing-log", payload)
+        run = self._queued_run("missing", "missing-log")
+        store = self._worker(max_attempts=2, retry_seconds=0)
+        self.assertEqual(run_once(store)["outcome"], "completed")
+        self.assertEqual(run_once(store)["outcome"], "registered_log_unavailable")
+        retry = self.store.get(self.identity.tenant_id, run.run_id)
+        self.assertEqual((retry.status, retry.checkpoint_step), ("retry_wait", 1))
+        self.assertEqual(run_once(store)["outcome"], "registered_log_unavailable")
+        failed = self.store.get(self.identity.tenant_id, run.run_id)
+        self.assertEqual((failed.status, failed.checkpoint_step, failed.last_error),
+                         ("failed", 1, "registered_log_unavailable"))
+        self.assertEqual(len(self._step_outputs(run)), 1)
+        self.assertIsNone(store.claim())
+
+        expired = self._queued_run("deadline")
+        with psycopg.connect(self.admin_dsn) as conn:
+            conn.execute("""
+                UPDATE agent_runs.run_tasks SET deadline_at = clock_timestamp() - interval '1 second'
+                WHERE tenant_id = %s AND run_id = %s
+            """, (self.identity.tenant_id, expired.run_id))
+        self.assertIsNone(store.claim())
+        state = self.store.get(self.identity.tenant_id, expired.run_id)
+        self.assertEqual((state.status, state.checkpoint_step, state.last_error),
+                         ("failed", 0, "run_deadline_exceeded"))
+
+        abandoned = self._queued_run("exhausted")
+        single_attempt = self._worker(max_attempts=1)
+        self.assertEqual(single_attempt.claim().run_id, abandoned.run_id)
+        self._expire_lease(abandoned)
+        self.assertIsNone(single_attempt.claim())
+        state = self.store.get(self.identity.tenant_id, abandoned.run_id)
+        self.assertEqual((state.status, state.checkpoint_step, state.last_error),
+                         ("failed", 0, "step_attempts_exhausted"))
+
+    def test_queue_capacity_serializes_new_requests_but_allows_replay(self):
+        with psycopg.connect(self.admin_dsn) as conn:
+            active = conn.execute("""
+                SELECT count(*) FROM agent_runs.runs WHERE status IN ('queued', 'running', 'retry_wait')
+            """).fetchone()[0]
+        self.store = RunStore(self.runtime_dsn, queue_limit=active + 1)
+
+        def submit(key):
+            with self.client() as client:
+                return client.post("/v1/runs", json=REQUEST, headers={"Idempotency-Key": key})
+
+        keys = ["at-capacity-1", "at-capacity-2"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(submit, keys))
+        self.assertEqual(sorted(r.status_code for r in responses), [202, 503])
+        self.assertEqual(self._counts(), (1, 1, 1))
+        accepted, rejected = sorted(zip(keys, responses), key=lambda item: item[1].status_code)
+        self.assertEqual(rejected[1].headers["Retry-After"], "5")
+        repeated = submit(accepted[0])
+        self.assertEqual(repeated.status_code, 200)
+        self.assertEqual(repeated.json(), accepted[1].json())
+
+    def test_runtime_role_cannot_change_worker_state(self):
+        run = self._queued_run()
+        with psycopg.connect(self.runtime_dsn) as conn:
+            with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                conn.execute(
+                    "UPDATE agent_runs.runs SET checkpoint_step = 1 WHERE tenant_id = %s AND run_id = %s",
+                    (self.identity.tenant_id, run.run_id),
+                )
