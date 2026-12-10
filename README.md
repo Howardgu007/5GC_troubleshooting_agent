@@ -257,6 +257,20 @@ acceptance is unconfirmed, or the registration outcome is unknown.
 
 ## Validation and scope
 
+The [PR regression workflow](.github/workflows/ci.yml) runs on pull requests to
+`main` and pushes to `main` with Python 3.11 and 3.12. It uses repository
+fixtures for the four-domain audit, including a valid report, a wrong spec
+version, and a different AMF commit. It also replays the frozen historical
+queries and runs the historical retrieval comparison tests. These checks do
+not need Ollama, Milvus, upstream Git checkouts, or a live spec MCP service.
+
+```bash
+python -m pip install .
+python -B -m unittest discover -s tests -v
+python -B -m unittest discover -s rag-eval -p test_compare_history_retrieval.py -v
+python -B rag-eval/eval_history_cases.py
+```
+
 The CLI is verified with synthetic cases, public free5GC log replays, and a local
 MCP backed by a pinned TS 23.502 catalog. The case replays use the structured report
 without Ollama. Legacy summary regression uses a local Ollama response stub.
@@ -273,8 +287,6 @@ version-mismatch controls.
 ```bash
 git -C local_db/code-demo/amf.git fetch --depth=1 --no-tags \
   https://github.com/free5gc/amf.git e677956010827159394054e4af490ca564dc9ebc
-python -m unittest discover -s tests -v
-python rag-eval/eval_history_cases.py
 python rag-eval/replay_four_domains.py \
   --free5gc-repo local_db/code-demo/free5gc.git --amf-repo local_db/code-demo/amf.git
 python rag-eval/audit_four_domains.py \
