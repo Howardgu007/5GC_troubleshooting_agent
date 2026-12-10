@@ -8,7 +8,6 @@ import re
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from urllib.parse import urlsplit
 
 import httpx2
 
@@ -17,7 +16,7 @@ from .case_input import LOG_ORIGINS, CaseInput, read_case
 from .code_evidence import lookup_amf_source
 from .ollama_summary import OllamaClient
 from .registration import Observation, RegistrationAssessment, RegistrationTrace, load_registration_trace
-from .spec_mcp import VERSION_PATTERN, SpecMcpClient
+from .spec_mcp import VERSION_PATTERN, SpecMcpClient, endpoint
 
 
 async def investigate(
@@ -93,18 +92,6 @@ async def run(args: argparse.Namespace, case: CaseInput | None, trace: Registrat
             }
             report["historical_evidence"] = history.evidence
     return report
-
-
-def endpoint(value: str) -> str:
-    try:
-        url = urlsplit(value)
-        valid = (url.scheme in ("http", "https") and url.hostname and url.username is None
-                 and not url.query and not url.fragment and url.port != 0)
-    except ValueError:
-        valid = False
-    if not valid:
-        raise argparse.ArgumentTypeError("Use an HTTP(S) URL with a host and no credentials or query.")
-    return value
 
 
 def main() -> int:

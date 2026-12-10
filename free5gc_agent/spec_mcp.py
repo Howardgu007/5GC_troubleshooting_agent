@@ -1,7 +1,9 @@
 """Consume the read-only TS 23.502 evidence contract."""
 
+import argparse
 from dataclasses import dataclass
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 import httpx2
 from mcp import Client, MCPError
@@ -21,6 +23,18 @@ KNOWN_ERRORS = (
     "INDEX_UNAVAILABLE",
     "TEMPORARILY_UNAVAILABLE",
 )
+
+
+def endpoint(value: str) -> str:
+    try:
+        url = urlsplit(value)
+        valid = (url.scheme in ("http", "https") and url.hostname and url.username is None
+                 and not url.query and not url.fragment and url.port != 0)
+    except ValueError:
+        valid = False
+    if not valid:
+        raise argparse.ArgumentTypeError("Use an HTTP(S) URL with a host and no credentials or query.")
+    return value
 
 
 class ClauseEvidence(BaseModel):
