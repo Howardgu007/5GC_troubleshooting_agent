@@ -103,8 +103,8 @@ A local Ollama model enables the optional case summary.
 
 ### Run the test image
 
-The [image job](.github/workflows/ci.yml) builds the Linux image after both
-Python regression jobs pass and runs a bundled AMF case with networking
+The [image job](.github/workflows/ci.yml) builds the Linux image after the
+Python and PostgreSQL checks pass and runs a bundled AMF case with networking
 disabled. It checks the NAS event and log digest, historical evidence, and that
 missing MCP evidence leaves the root cause undetermined. Pull requests run the
 same smoke check. Successful `main` pushes keep the tested image as an Actions
@@ -140,6 +140,68 @@ docker run --rm --pull never --network "container:$spec_query" "$image" \
 With the official V17.15.0 baseline indexed, check `mcp.status=found` and the
 fixed clause in `normative_evidence`. Exit 2 is expected for the JSON partial
 report without a model.
+
+### Persist a Run in the local test API
+
+The optional Run service registers a fixed case input in PostgreSQL and stores
+the submitted Run and its initial task together. This slice stops at
+`queued`. The investigation and audit examples below use the existing CLI.
+The API binds to loopback in this example. It uses the tenant and actor from
+deployment configuration for all requests.
+
+Install the optional service dependencies. The Docker commands create a
+separate PostgreSQL 17 test database with a named volume and loopback port.
+The credentials below are for this local test database.
+
+```bash
+python -m pip install '.[run]'
+docker run -d --name 5gc-agent-run-db \
+  -p 127.0.0.1:15432:5432 \
+  -e POSTGRES_DB=agent_runs -e POSTGRES_USER=agent_admin \
+  -e POSTGRES_PASSWORD=local-admin -v 5gc-agent-run-data:/var/lib/postgresql/data \
+  postgres:17
+docker exec 5gc-agent-run-db pg_isready -h 127.0.0.1 -U agent_admin -d agent_runs
+docker exec -i 5gc-agent-run-db psql -v ON_ERROR_STOP=1 -U agent_admin -d agent_runs <<'SQL'
+CREATE ROLE agent_runtime LOGIN PASSWORD 'local-runtime';
+SQL
+
+export AGENT_RUN_ADMIN_DSN=postgresql://agent_admin:local-admin@127.0.0.1:15432/agent_runs
+python -m free5gc_agent.run_service.admin migrate --runtime-role agent_runtime
+python -m free5gc_agent.run_service.admin register-case \
+  --tenant demo --actor operator --input-revision demo-v1 \
+  --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic
+
+export AGENT_RUN_DSN=postgresql://agent_runtime:local-runtime@127.0.0.1:15432/agent_runs
+export AGENT_RUN_TENANT_ID=demo AGENT_RUN_ACTOR_ID=operator
+python -m uvicorn free5gc_agent.run_service.api:from_environment --factory --host 127.0.0.1 --port 8080
+```
+
+Wait for PostgreSQL to accept connections before creating the runtime role.
+An existing test database already has its runtime role and volume. Run the
+same migration command to apply new migrations when needed.
+
+```bash
+curl -i http://127.0.0.1:8080/v1/runs \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: amf-demo-v1' \
+  -d '{"case_id":"AMF-DEMO-001","input_revision":"demo-v1","spec_version":"17.15.0"}'
+```
+
+The first request returns `202`. Follow its `Location` header with a GET to
+read the Run. Repeating the same request and key returns `200` with the
+same Run ID. Changing the request with that key returns `409`. The RAG
+specification is explicitly pinned at submission. For attached logs, register
+the fixture from a path that will remain available to the investigation worker.
+
+GitHub Actions runs the PostgreSQL intake suite separately from the CLI unit
+tests. To repeat it against a dedicated disposable PostgreSQL database, install
+`.[run]` and `httpx`, set `AGENT_RUN_TEST_DSN` to its administrator connection
+string and run:
+
+```bash
+python -B -m unittest discover -s tests_integration -v
+```
 
 ### Run a case with or without an AMF attachment
 
