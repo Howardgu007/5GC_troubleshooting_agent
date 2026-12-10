@@ -1,0 +1,9 @@
+**
+!pyproject.toml
+!free5gc_agent/
+!free5gc_agent/*.py
+!examples/
+!examples/amf-registration-case.json
+!examples/amf-registration-auth-failure.log
+!examples/amf-registration-sync-failure.log
+!examples/public-fault-cases.jsonl

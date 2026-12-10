@@ -1,4 +1,4 @@
-name: PR regression
+name: Regression and test images
 
 on:
   pull_request:
@@ -33,3 +33,36 @@ jobs:
         run: python -B -m unittest discover -s rag-eval -p test_compare_history_retrieval.py -v
       - name: Replay frozen historical queries
         run: python -B rag-eval/eval_history_cases.py
+
+  test-image:
+    name: Agent container smoke
+    needs: regression
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      IMAGE: 5gc-troubleshooting-agent:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Build the tested commit
+        run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Replay the bundled synthetic case
+        run: bash deploy/smoke.sh "$IMAGE"
+      - name: Package the tested image
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          mkdir image-artifact
+          docker image inspect --format '{{.Id}}' "$IMAGE" > image-artifact/image-id.txt
+          printf '%s\n' "$GITHUB_SHA" > image-artifact/commit.txt
+          docker image save "$IMAGE" | gzip > image-artifact/image.tar.gz
+          (cd image-artifact && sha256sum image.tar.gz > SHA256SUMS)
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: agent-test-image-${{ github.sha }}
+          path: image-artifact/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
