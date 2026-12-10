@@ -7,6 +7,7 @@ from psycopg import IsolationLevel
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .access import lock_case, require_case_role, visible_run
 from .evidence import EVIDENCE_STEPS, Evidence, EvidenceList
 from .models import Identity, Run, RunRequest, sha256_json
 
@@ -70,14 +71,14 @@ def register_case_input(
     return digest
 
 
-def _get_admission(conn, tenant_id: str, key: str) -> dict | None:
+def _get_admission(conn, tenant_id: str, scope: str, key: str) -> dict | None:
     return conn.execute(f"""
         SELECT {_RUN_COLUMNS}, i.request_sha256, c.input_sha256
         FROM agent_runs.idempotency_keys AS i
         JOIN agent_runs.runs AS r USING (tenant_id, run_id)
         JOIN agent_runs.case_inputs AS c USING (tenant_id, case_id, input_revision)
-        WHERE i.tenant_id = %s AND i.idempotency_key = %s
-    """, (tenant_id, key)).fetchone()
+        WHERE i.tenant_id = %s AND i.key_scope = %s AND i.idempotency_key = %s
+    """, (tenant_id, scope, key)).fetchone()
 
 
 def _fingerprint(request: RunRequest, input_sha256: str) -> str:
@@ -98,18 +99,23 @@ class RunStore:
         self.queue_limit = queue_limit
         self.run_timeout_seconds = run_timeout_seconds
 
-    def get(self, tenant_id: str, run_id: UUID) -> Run | None:
+    def get(self, tenant_id: str, run_id: UUID, *, actor_id: str | None = None) -> Run | None:
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
+            conn.isolation_level = IsolationLevel.REPEATABLE_READ
+            if actor_id is not None and not visible_run(conn, tenant_id, run_id, actor_id):
+                return None
             row = conn.execute(f"""
                 SELECT {_RUN_COLUMNS} FROM agent_runs.runs AS r
                 WHERE r.tenant_id = %s AND r.run_id = %s
             """, (tenant_id, run_id)).fetchone()
         return Run.model_validate(row) if row is not None else None
 
-    def list_evidence(self, tenant_id: str, run_id: UUID) -> EvidenceList | None:
+    def list_evidence(self, tenant_id: str, run_id: UUID, *, actor_id: str | None = None) -> EvidenceList | None:
         params = (tenant_id, run_id)
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
             conn.isolation_level = IsolationLevel.REPEATABLE_READ
+            if actor_id is not None and not visible_run(conn, tenant_id, run_id, actor_id):
+                return None
             visible = conn.execute("""
                 SELECT c.evidence_revision FROM agent_runs.runs AS r
                 JOIN agent_runs.cases AS c USING (tenant_id, case_id)
@@ -133,8 +139,13 @@ class RunStore:
                 evidence_revision=visible["evidence_revision"],
             )
 
-    def get_evidence(self, tenant_id: str, run_id: UUID, evidence_id: UUID) -> Evidence | None:
+    def get_evidence(
+        self, tenant_id: str, run_id: UUID, evidence_id: UUID, *, actor_id: str | None = None,
+    ) -> Evidence | None:
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
+            conn.isolation_level = IsolationLevel.REPEATABLE_READ
+            if actor_id is not None and not visible_run(conn, tenant_id, run_id, actor_id):
+                return None
             row = conn.execute(f"""
                 {_EVIDENCE_VIEW}
                 WHERE e.tenant_id = %s AND e.run_id = %s AND e.evidence_id = %s
@@ -143,11 +154,17 @@ class RunStore:
 
     def submit(
         self, identity: Identity, key: str, request: RunRequest, workflow_revision: str,
+        *, enforce_grants: bool = False,
     ) -> tuple[Run, bool]:
         tenant_id = identity.tenant_id
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
             conn.isolation_level = IsolationLevel.READ_COMMITTED
-            existing = _get_admission(conn, tenant_id, key)
+            scope = ""
+            if enforce_grants:
+                lock_case(conn, tenant_id, request.case_id)
+                require_case_role(conn, identity, request.case_id, "operator")
+                scope = sha256_json({"actor_id": identity.actor_id, "case_id": request.case_id})
+            existing = _get_admission(conn, tenant_id, scope, key)
             if existing is not None:
                 return _replay(existing, request)
 
@@ -160,14 +177,14 @@ class RunStore:
 
             run_id = uuid4()
             reserved = conn.execute("""
-                INSERT INTO agent_runs.idempotency_keys (tenant_id, idempotency_key, run_id, request_sha256)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+                INSERT INTO agent_runs.idempotency_keys (tenant_id, key_scope, idempotency_key, run_id, request_sha256)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (tenant_id, key_scope, idempotency_key) DO NOTHING
                 RETURNING run_id
-            """, (tenant_id, key, run_id, _fingerprint(request, case_input["input_sha256"]))).fetchone()
+            """, (tenant_id, scope, key, run_id, _fingerprint(request, case_input["input_sha256"]))).fetchone()
             if reserved is None:
                 # A separate statement sees the winner committed after this transaction started.
-                existing = _get_admission(conn, tenant_id, key)
+                existing = _get_admission(conn, tenant_id, scope, key)
                 if existing is None:
                     raise RuntimeError("Committed Run admission could not be read.")
                 return _replay(existing, request)

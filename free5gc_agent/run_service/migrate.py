@@ -46,7 +46,7 @@ def migrate(
         conn.execute(sql.SQL("GRANT SELECT ON agent_runs.case_inputs TO {}").format(role))
         conn.execute(sql.SQL("GRANT SELECT ON agent_runs.run_steps, agent_runs.run_evidence TO {}").format(role))
         conn.execute(sql.SQL("""
-            GRANT SELECT ON agent_runs.cases, agent_runs.evidence_withdrawals,
+            GRANT SELECT ON agent_runs.cases, agent_runs.case_grants, agent_runs.evidence_withdrawals,
                 agent_runs.report_versions, agent_runs.report_evidence TO {}
         """).format(role))
         conn.execute(sql.SQL("""
@@ -75,7 +75,7 @@ def migrate(
             reviewer = sql.Identifier(reviewer_role)
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA agent_runs TO {}").format(reviewer))
             conn.execute(sql.SQL("""
-                GRANT SELECT ON agent_runs.cases, agent_runs.runs, agent_runs.run_evidence,
+                GRANT SELECT ON agent_runs.cases, agent_runs.case_grants, agent_runs.runs, agent_runs.run_evidence,
                     agent_runs.report_versions, agent_runs.report_evidence TO {}
             """).format(reviewer))
             conn.execute(sql.SQL("GRANT UPDATE (evidence_revision) ON agent_runs.cases TO {}").format(reviewer))

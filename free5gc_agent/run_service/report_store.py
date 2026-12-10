@@ -1,6 +1,5 @@
 """Consistent snapshots, versioned report publication and evidence withdrawal."""
 
-import json
 from uuid import UUID
 
 import psycopg
@@ -8,6 +7,7 @@ from psycopg import IsolationLevel
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .access import lock_case, require_case_role, visible_run
 from .evidence import Evidence
 from .models import Identity
 from .report_models import DOMAINS, ReportClaim, ReportDraft, ReportVersion, ReviewSnapshot, Withdrawal, WithdrawalRequest
@@ -17,9 +17,8 @@ class WithdrawalConflictError(Exception):
     pass
 
 
-def _lock_case(conn, tenant_id: str, case_id: str) -> int | None:
-    key = json.dumps([tenant_id, case_id], ensure_ascii=False)
-    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 81749))", (key,))
+def _lock_case_revision(conn, tenant_id: str, case_id: str) -> int | None:
+    lock_case(conn, tenant_id, case_id)
     row = conn.execute("""
         SELECT evidence_revision FROM agent_runs.cases WHERE tenant_id = %s AND case_id = %s
     """, (tenant_id, case_id)).fetchone()
@@ -77,7 +76,7 @@ class ReportStore:
             raise ValueError("A verified report must cite the full audited four-domain snapshot.")
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
             conn.isolation_level = IsolationLevel.READ_COMMITTED
-            current = _lock_case(conn, tenant_id, snapshot.case_id)
+            current = _lock_case_revision(conn, tenant_id, snapshot.case_id)
             if current != snapshot.evidence_revision:
                 return None
             pending = conn.execute("""
@@ -118,6 +117,7 @@ class ReportStore:
 
     def withdraw(
         self, identity: Identity, run_id: UUID, evidence_id: UUID, request: WithdrawalRequest,
+        *, enforce_grants: bool = False,
     ) -> Withdrawal | None:
         params = (identity.tenant_id, run_id)
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
@@ -128,9 +128,11 @@ class ReportStore:
             if run is None:
                 return None
             case_id = run["case_id"]
-            revision = _lock_case(conn, identity.tenant_id, case_id)
+            revision = _lock_case_revision(conn, identity.tenant_id, case_id)
             if revision is None:
                 return None
+            if enforce_grants:
+                require_case_role(conn, identity, case_id, "reviewer")
             replay = conn.execute("""
                 SELECT * FROM agent_runs.evidence_withdrawals
                 WHERE tenant_id = %s AND run_id = %s AND operation_id = %s
@@ -179,11 +181,13 @@ class ReportStore:
                 """, params)
             return view
 
-    def list_reports(self, tenant_id: str, run_id: UUID, version: int | None = None) -> list[ReportVersion] | None:
+    def list_reports(
+        self, tenant_id: str, run_id: UUID, version: int | None = None, *, actor_id: str | None = None,
+    ) -> list[ReportVersion] | None:
         params = (tenant_id, run_id)
         with psycopg.connect(self.dsn, row_factory=dict_row, connect_timeout=3) as conn:
             conn.isolation_level = IsolationLevel.REPEATABLE_READ
-            if conn.execute("SELECT 1 FROM agent_runs.runs WHERE tenant_id = %s AND run_id = %s", params).fetchone() is None:
+            if not visible_run(conn, tenant_id, run_id, actor_id):
                 return None
             reports = conn.execute("""
                 SELECT version, evidence_revision, audit_status, source_checks, created_at
