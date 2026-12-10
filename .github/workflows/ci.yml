@@ -137,6 +137,9 @@ jobs:
           AGENT_RUN_B7_AMF_REPO: /src/local_db/b7/amf.git
         run: |
           docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$AGENT_RUN_B7_IMAGE" .
+          # Git checks repository ownership even on a read-only mount.
+          # Match the image's non-root user for these disposable Git fixtures.
+          sudo chown -R 10001:10001 local_db/b7/free5gc.git local_db/b7/amf.git
           python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
       - name: Show MCP diagnostics on failure
         if: failure()
