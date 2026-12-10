@@ -101,6 +101,46 @@ The Agent defaults to `http://127.0.0.1:8765/mcp`. Use `--mcp-url` to select ano
 endpoint and `--version` to select another indexed TS 23.502 version.
 A local Ollama model enables the optional case summary.
 
+### Run the test image
+
+The [image job](.github/workflows/ci.yml) builds the Linux image after both
+Python regression jobs pass and runs a bundled AMF case with networking
+disabled. It checks the NAS event and log digest, historical evidence, and that
+missing MCP evidence leaves the root cause undetermined. Pull requests run the
+same smoke check. Successful `main` pushes keep the tested image as an Actions
+artifact for 14 days.
+
+Download `agent-test-image-<commit>` from the corresponding Actions run,
+then load and verify it in a Linux Docker test environment:
+
+```bash
+sha256sum -c SHA256SUMS && docker image load -i image.tar.gz
+image="5gc-troubleshooting-agent:$(cat commit.txt)"
+test "$(docker image inspect --format '{{.Id}}' "$image")" = "$(cat image-id.txt)"
+test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image")" = "$(cat commit.txt)"
+```
+
+Run the reproducible smoke from the Agent checkout at that commit:
+
+```bash
+bash deploy/smoke.sh "$image"
+```
+
+Use a previous verified image artifact and its image ID to rerun an older
+Agent build. The container runs one CLI invocation. For a paired test, set
+`spec_query` to the running 3GPP query container ID and share its network
+namespace so that the MCP connection reaches its loopback listener:
+
+```bash
+docker run --rm --pull never --network "container:$spec_query" "$image" \
+  --case examples/amf-registration-case.json \
+  --log examples/amf-registration-sync-failure.log --log-origin synthetic
+```
+
+With the official V17.15.0 baseline indexed, check `mcp.status=found` and the
+fixed clause in `normative_evidence`. Exit 2 is expected for the JSON partial
+report without a model.
+
 ### Run a case with or without an AMF attachment
 
 ```bash
