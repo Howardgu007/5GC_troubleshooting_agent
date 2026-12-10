@@ -1,13 +1,20 @@
+import hashlib
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from copy import deepcopy
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
+from free5gc_agent import audit_report
 from free5gc_agent.registration import read_registration
-from test_case_intake import CASE, FAILURE, run_cli
+from test_case_intake import CASE, FAILURE, LOOKUP, run_cli
 
 
 HANDLER = "internal/gmm/handler.go"
@@ -73,11 +80,13 @@ class CodeEvidenceTests(unittest.TestCase):
             }
         self.case.write_text(json.dumps(case), encoding="utf-8")
 
-    def report(self, *, log=FAILURE, amf_repo=None):
+    def report(self, *, log=FAILURE, amf_repo=None, history=None):
         args = ["--case", self.case, "--free5gc-repo", self.free5gc_repo,
                 "--amf-repo", amf_repo or self.amf_repo]
         if log:
             args += ["--log", log, "--log-origin", "synthetic"]
+        if history is not None:
+            args += ["--history-cases", history]
         exit_code, stdout, stderr, mcp_calls = run_cli(*args)
         self.assertEqual(2, exit_code, stderr)
         self.assertEqual(1, mcp_calls, stderr)
@@ -140,3 +149,45 @@ class CodeEvidenceTests(unittest.TestCase):
         ):
             with self.subTest(altered=altered):
                 self.assertFalse(verify_amf_source(self.amf_repo, runtime, cause, altered))
+
+    def test_four_domain_audit_cli_accepts_control_and_rejects_wrong_version_or_commit(self):
+        self.write_case()
+        history = CASE.with_name("public-fault-cases.jsonl")
+        control = self.report(history=history)
+        for domain in ("observations", "normative_evidence", "implementation_evidence", "historical_evidence"):
+            self.assertTrue(control[domain], domain)
+
+        wrong_version = deepcopy(control)
+        wrong_version["normative_evidence"][0]["version"] = "17.14.0"
+        wrong_commit = deepcopy(control)
+        wrong_commit["implementation_evidence"][0]["commit"] = self.alternate_commit
+        report_path = self.sandbox / "four-domain-report.json"
+        argv = [
+            "audit_report", "--report", report_path, "--case", self.case, "--log", FAILURE,
+            "--log-origin", "synthetic", "--free5gc-repo", self.free5gc_repo,
+            "--amf-repo", self.amf_repo, "--history-cases", history,
+            "--version", LOOKUP.evidence.version,
+        ]
+        for name, document, domain, location in (
+            ("control", control, None, None),
+            ("wrong-version", wrong_version, "spec", "$.normative_evidence[0].version"),
+            ("wrong-commit", wrong_commit, "code", "$.implementation_evidence[0].commit"),
+        ):
+            with self.subTest(name=name):
+                raw = json.dumps(document, ensure_ascii=False).encode("utf-8")
+                report_path.write_bytes(raw)
+                output = StringIO()
+                with (patch.object(sys, "argv", list(map(str, argv))),
+                      patch.object(audit_report.SpecMcpClient, "registration_clause", return_value=LOOKUP) as mcp,
+                      redirect_stdout(output)):
+                    code = audit_report.main()
+                mcp.assert_awaited_once_with(LOOKUP.evidence.version)
+                result = json.loads(output.getvalue())
+                self.assertEqual(hashlib.sha256(raw).hexdigest(), result["report_sha256"])
+                self.assertEqual(0 if domain is None else 1, code)
+                self.assertEqual("references_verified" if domain is None else "needs_review", result["status"])
+                expected = {key: {"status": "verified", "paths": []}
+                            for key in ("case", "log", "spec", "code", "history")}
+                if domain is not None:
+                    expected[domain] = {"status": "mismatch", "paths": [location]}
+                self.assertEqual(expected, result["checks"])
