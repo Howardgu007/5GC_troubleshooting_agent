@@ -342,6 +342,47 @@ independent protected HTTP process using a generated test key.
 python -B -m unittest discover -s tests_integration -p test_run_access.py -v
 ```
 
+### Exercise the Kong HTTPS gateway
+
+The [Compose test topology](deploy/kong/compose.yaml) publishes only Kong's
+HTTPS listener on loopback. Kong uses a pinned OSS 3.9.5 image in DB-less mode.
+The [route configuration](deploy/kong/kong.yaml) allows Run submission,
+reads and evidence withdrawal under the HTTP Host `run.localhost`. The API
+uses its protected factory and verifies signed access tokens and current case
+grants. Kong rejects oversize bodies with `413` and route quota excess with
+`429`. The API's queue exhaustion response stays `503` with `Retry-After`.
+
+Run the disposable suite on Linux or a WSL distribution with Docker
+integration, Docker Compose, Python 3 and OpenSSL:
+
+```bash
+bash deploy/kong/smoke.sh
+```
+
+The suite allocates a loopback port, generates a test CA and signing key, and
+uses an isolated PostgreSQL volume. It verifies TLS, routing, authorization,
+quotas, an upstream timeout after commit, and configuration rollback. On
+exit it removes the test project and volume. To use an existing Agent image,
+set `AGENT_IMAGE`. Without official inputs, this suite publishes a partial Run
+report with the bundled log and history fixtures.
+
+GitHub Actions runs `bash deploy/kong/smoke.sh --official` after B7. To repeat
+that mode, supply absolute paths to the same source inputs. The spec catalog
+root contains `data/index/spec_clauses.sqlite3`. Use the pinned checkout and
+the two bare Git repositories from the [CI B7 job](.github/workflows/ci.yml).
+
+```bash
+export KONG_B7_SPEC_CHECKOUT=/path/to/3gpp_spec_downloader
+export KONG_B7_SPEC_CATALOG=/path/to/approved-3gpp-data-root
+export AGENT_RUN_B7_FREE5GC_REPO=/path/to/free5gc.git
+export AGENT_RUN_B7_AMF_REPO=/path/to/amf.git
+bash deploy/kong/smoke.sh --official
+```
+
+The lab uses a single gateway with local per-IP counters and a private HTTP
+upstream. Enterprise issuer integration, key rotation, cross-host upstream TLS
+and shared quotas have their own acceptance requirements.
+
 ### Run a case with or without an AMF attachment
 
 ```bash
