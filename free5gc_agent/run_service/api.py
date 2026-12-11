@@ -12,6 +12,7 @@ from pydantic import TypeAdapter
 
 from .access import CaseActionForbiddenError, CaseNotVisibleError
 from .evidence import Evidence, EvidenceList
+from .jwks import KeyServiceUnavailableError
 from .models import WORKFLOW_REVISION, IdempotencyKey, Identity, Revision, Run, RunRequest
 from .report_models import ReportVersion, Withdrawal, WithdrawalRequest
 from .report_store import ReportStore, WithdrawalConflictError
@@ -26,7 +27,7 @@ def create_app(
     if (identity is None) == (verifier is None):
         raise ValueError("Configure exactly one Run API identity source.")
     revision = TypeAdapter(Revision).validate_python(workflow_revision)
-    app = FastAPI(title="5GC Agent Run API")
+    app = FastAPI(title="5GC Agent Run API", lifespan=verifier.lifespan if verifier is not None else None)
     reports = ReportStore(store.dsn)
     protected = verifier is not None
 
@@ -43,11 +44,15 @@ def create_app(
                     char.isspace() for char in token
                 ):
                     raise InvalidAccessTokenError
-                request.state.identity = verifier.verify(token)
+                request.state.identity = await verifier.verify(token)
             except InvalidAccessTokenError:
                 response = JSONResponse({"detail": "Invalid or missing access token."}, status_code=401,
                                         headers={"WWW-Authenticate": "Bearer"})
                 auth_result = "rejected"
+            except KeyServiceUnavailableError:
+                response = JSONResponse({"detail": "Access token verification temporarily unavailable."},
+                                        status_code=503)
+                auth_result = "dependency_unavailable"
             else:
                 response = await call_next(request)
                 auth_result = "verified"
