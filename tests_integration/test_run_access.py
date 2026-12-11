@@ -365,7 +365,7 @@ class RunAccessTests(unittest.TestCase):
         self.assertEqual(self.counts(), (1, 1, 1))
 
     def test_C_A06_scope_and_previous_schema_upgrade(self):
-        self.assertEqual(self.applied, [5])
+        self.assertEqual(self.applied, [5, 6])
         self.assertEqual(migrate(self.admin_dsn, *self.roles), [])
         self.grant("operator", "operator")
         self.grant("operator", "operator", case=self.other_case)
