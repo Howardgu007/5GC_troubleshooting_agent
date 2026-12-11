@@ -50,9 +50,10 @@ def wait_for(probe, description, timeout=40):
 
 
 class Lab:
-    def __init__(self, directory, official):
+    def __init__(self, directory, official, check_jwks):
         self.directory = Path(directory)
         self.official = official
+        self.check_jwks = check_jwks
         self.project = f"5gca-kong-{secrets.token_hex(5)}"
         self.image = os.environ.get("AGENT_IMAGE", f"5gca-kong-agent:{self.project}")
         self.own_image = "AGENT_IMAGE" not in os.environ
@@ -95,21 +96,33 @@ class Lab:
         base = self.directory
         run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-x509", "-days", "2",
              "-subj", "/CN=5GCAgent disposable test CA", "-keyout", str(base / "ca.key"),
-             "-out", str(base / "ca.pem"), "-addext", "basicConstraints=critical,CA:TRUE"])
-        run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=run.localhost",
-             "-keyout", str(base / "gateway.key"), "-out", str(base / "gateway.csr")])
-        extensions = base / "server-ext.cnf"
-        extensions.write_text("subjectAltName=DNS:run.localhost,IP:127.0.0.1\nextendedKeyUsage=serverAuth\n")
-        run(["openssl", "x509", "-req", "-in", str(base / "gateway.csr"), "-CA", str(base / "ca.pem"),
-             "-CAkey", str(base / "ca.key"), "-CAcreateserial", "-days", "2",
-             "-extfile", str(extensions), "-out", str(base / "gateway.pem")])
+             "-out", str(base / "ca.pem"), "-addext", "basicConstraints=critical,CA:TRUE",
+             "-addext", "keyUsage=critical,keyCertSign,cRLSign"])
+        self.issue_certificate("gateway", "run.localhost", "DNS:run.localhost,IP:127.0.0.1")
+        if self.check_jwks:
+            self.issue_certificate("jwks", "jwks", "DNS:jwks")
         run(["openssl", "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048",
              "-out", str(base / "token.key")])
         run(["openssl", "pkey", "-in", str(base / "token.key"), "-pubout", "-out", str(base / "token-public.pem")])
         # The parent directory is private. Only these individually mounted files need container read access.
-        for name in ("gateway.key", "gateway.pem", "token-public.pem"):
-            (base / name).chmod(0o444)
+        (base / "token-public.pem").chmod(0o444)
         self.ssl = ssl.create_default_context(cafile=str(base / "ca.pem"))
+
+    def issue_certificate(self, name, host, names):
+        base = self.directory
+        key, csr, certificate = (base / f"{name}.{extension}" for extension in ("key", "csr", "pem"))
+        run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", f"/CN={host}",
+             "-keyout", str(key), "-out", str(csr)])
+        extensions = base / f"{name}-ext.cnf"
+        extensions.write_text(
+            f"subjectAltName={names}\nextendedKeyUsage=serverAuth\n"
+            "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid,issuer\n",
+        )
+        run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(base / "ca.pem"),
+             "-CAkey", str(base / "ca.key"), "-CAcreateserial", "-days", "2",
+             "-extfile", str(extensions), "-out", str(certificate)])
+        for path in (key, certificate):
+            path.chmod(0o444)
 
     def token(self, actor, *, expiry=None, audience=AUDIENCE):
         def encode(data):
@@ -350,6 +363,38 @@ for host, port in [('run-api', 8080), ('postgres', 5432), ('kong', 8001), ('kong
         )
         assert marker not in logs and operator not in logs
         print("PASS C-K06 log correlation, redaction, and configuration rollback", flush=True)
+        if self.check_jwks:
+            self.verify_jwks(route, operator, latest)
+
+    def verify_jwks(self, route, operator, latest):
+        self.files.append(HERE / "jwks-fixture.yaml")
+        self.compose("up", "-d", "jwks")
+        self.compose("up", "-d", "--no-deps", "--force-recreate", "run-api")
+        self.ready(authenticated=True)
+        path = route + "/reports/2"
+        state = self.fixture("state")
+        assert expect(200, self.request("GET", path, bearer=operator))[1] == latest
+        queued, _ = expect(503, self.submit(operator, "jwks-queue-full"))
+        assert queued["retry-after"] == "5"
+        assert any(f"request_id={queued['x-request-id']} " in line and "status=503 auth=verified" in line
+                   for line in self.logs().splitlines())
+
+        self.compose("stop", "jwks")
+        # A fresh API process has no cached key, so the issuer outage is visible immediately.
+        self.compose("up", "-d", "--no-deps", "--force-recreate", "run-api")
+        self.ready()
+        marker = "jwks-log-" + secrets.token_hex(12)
+        unavailable, _ = expect(503, self.request("GET", path + "?marker=" + marker, bearer=operator))
+        rejected, _ = expect(401, self.request("GET", path + "?marker=" + marker, bearer="invalid-" + marker))
+        assert unavailable["cache-control"] == rejected["cache-control"] == "no-store"
+        assert "retry-after" not in unavailable
+        logs = wait_for(
+            lambda: self.correlated_logs((unavailable, 503, "dependency_unavailable"), (rejected, 401, "rejected")),
+            "correlated issuer outage and invalid credential",
+        )
+        assert marker not in logs and operator not in logs
+        assert self.fixture("state") == state
+        print("PASS C-I06 Kong JWKS, issuer outage, queue status, and log redaction", flush=True)
 
     def correlated_logs(self, *requests):
         logs = self.logs()
@@ -368,12 +413,13 @@ for host, port in [('run-api', 8080), ('postgres', 5432), ('kong', 8001), ('kong
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--official", action="store_true", help="Require the official MCP and pinned Git input paths.")
+    parser.add_argument("--jwks", action="store_true", help="Also exercise the protected JWKS entry through Kong.")
     args = parser.parse_args()
     missing = [name for name in OFFICIAL_INPUTS if not os.environ.get(name)]
     if args.official and missing:
         parser.error("Missing official inputs: " + ", ".join(missing))
     with tempfile.TemporaryDirectory(prefix="5gca-kong-") as directory:
-        lab = Lab(directory, args.official)
+        lab = Lab(directory, args.official, args.jwks)
         try:
             lab.start()
             lab.verify()

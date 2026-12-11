@@ -89,6 +89,22 @@ def spec_app():
     )
 
 
+def jwks_app():
+    import jwt
+    from cryptography.hazmat.primitives.serialization import load_pem_public_key
+    from fastapi import FastAPI
+
+    public_key = load_pem_public_key(Path("/run/issuer/token-public.pem").read_bytes())
+    key = jwt.algorithms.RSAAlgorithm.to_jwk(public_key, as_dict=True)
+    app = FastAPI()
+
+    @app.get("/keys")
+    def keys():
+        return {"keys": [{**key, "kid": "kong-test", "alg": "RS256", "use": "sig"}]}
+
+    return app
+
+
 if __name__ == "__main__":
     target = os.environ["AGENT_RUN_ADMIN_DSN"]
     action = sys.argv[1]

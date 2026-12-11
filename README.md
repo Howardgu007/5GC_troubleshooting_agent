@@ -305,10 +305,10 @@ python -m free5gc_agent.run_service.admin grant-case \
 ```
 
 The actor is the token subject. The issuer must be trusted to assert
-`tenant_id`. Set the values below for the issuer and key that actually issue
-your test access tokens. The API requires a signed RS256 access token with
-`typ=at+jwt`, the configured `kid`, and claims `iss`, `aud`, `exp`, `sub`
-and `tenant_id`. The API verifies `nbf` when present.
+`tenant_id`. The API requires a signed RS256 access token with `typ=at+jwt`,
+a trusted `kid`, and claims `iss`, `aud`, `exp`, `sub` and `tenant_id`.
+It validates `nbf` and `iat` when present. For a fixed key, configure the
+issuer, audience, key ID and PEM path together:
 
 ```bash
 export AGENT_RUN_TOKEN_ISSUER=https://issuer.example.org
@@ -318,6 +318,22 @@ export AGENT_RUN_TOKEN_PUBLIC_KEY=/absolute/path/to/run-api-public-key.pem
 python -m uvicorn free5gc_agent.run_service.api:protected_from_environment \
   --factory --host 127.0.0.1 --port 8080 --no-access-log
 ```
+
+To use an issuer's rotating keys, select JWKS mode with
+`AGENT_RUN_TOKEN_JWKS_URL` and the same issuer and audience settings. Leave the
+static key ID and PEM path unset. Run the protected Uvicorn factory shown
+above with an outbound HTTPS path to that URL. For a private CA, set
+`AGENT_RUN_TOKEN_JWKS_CA_FILE` to its trusted CA bundle. The API checks the
+server certificate and hostname and uses the configured URL directly.
+
+The API refreshes keys about once per minute with a two-second fetch deadline
+and a minimum ten-second interval between attempts per process. When a refresh
+fails, a cached matching key remains usable for up to five minutes from the
+last successful fetch. The API drops keys absent from the latest successful
+refresh. A request the API cannot verify because keys are temporarily
+unavailable receives `503` before admission. When the API can establish that
+the credential is invalid, it returns `401`. Plan key overlap and test the
+issuer's claim format and rotation schedule before deployment.
 
 Send `Authorization: Bearer <access-token>` with each request. Missing or
 invalid credentials return `401`. An authenticated caller gets `404` for an
@@ -340,7 +356,11 @@ independent protected HTTP process using a generated test key.
 
 ```bash
 python -B -m unittest discover -s tests_integration -p test_run_access.py -v
+python -B -m unittest discover -s tests_integration -p test_run_jwks.py -v
 ```
+
+The JWKS suite also runs a local HTTPS issuer with generated keys to cover
+rotation, timeouts, cache expiry, authorization and recovery.
 
 ### Exercise the Kong HTTPS gateway
 
@@ -366,8 +386,10 @@ exit it removes the test project and volume. To use an existing Agent image,
 set `AGENT_IMAGE`. Without official inputs, this suite publishes a partial Run
 report with the bundled log and history fixtures.
 
-GitHub Actions runs `bash deploy/kong/smoke.sh --official` after B7. To repeat
-that mode, supply absolute paths to the same source inputs. The spec catalog
+Add `--jwks` to exercise the HTTPS issuer through Kong and verify that the
+authentication outage and Run queue responses can be distinguished.
+GitHub Actions runs `bash deploy/kong/smoke.sh --official --jwks` after B7.
+To repeat that mode, supply absolute paths to the same source inputs. The spec catalog
 root contains `data/index/spec_clauses.sqlite3`. Use the pinned checkout and
 the two bare Git repositories from the [CI B7 job](.github/workflows/ci.yml).
 
@@ -376,12 +398,12 @@ export KONG_B7_SPEC_CHECKOUT=/path/to/3gpp_spec_downloader
 export KONG_B7_SPEC_CATALOG=/path/to/approved-3gpp-data-root
 export AGENT_RUN_B7_FREE5GC_REPO=/path/to/free5gc.git
 export AGENT_RUN_B7_AMF_REPO=/path/to/amf.git
-bash deploy/kong/smoke.sh --official
+bash deploy/kong/smoke.sh --official --jwks
 ```
 
-The lab uses a single gateway with local per-IP counters and a private HTTP
-upstream. Enterprise issuer integration, key rotation, cross-host upstream TLS
-and shared quotas have their own acceptance requirements.
+The lab uses a single gateway with local per-IP counters, a private HTTP
+upstream, and a local issuer fixture in JWKS mode. Real issuer integration,
+cross-host upstream TLS and shared quotas have their own acceptance requirements.
 
 ### Run a case with or without an AMF attachment
 
