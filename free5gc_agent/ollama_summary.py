@@ -53,6 +53,71 @@ class SummaryResult:
     error: str | None = None
 
 
+class SummaryError(ValueError):
+    def __init__(self, status: Literal["unavailable", "invalid_response"], code: str):
+        super().__init__(code)
+        self.status = status
+        self.code = code
+
+
+@dataclass(frozen=True)
+class SummaryContext:
+    observations: list[Observation]
+    assessment: RegistrationAssessment
+    specification: dict
+
+    def required_lines(self) -> set[int]:
+        required = {self.assessment.observed_at}
+        if cause := self.assessment.nas_5gmm_cause:
+            required.update((cause.failure_line, cause.line))
+        return required
+
+    def request(self, model: str, **options: int) -> dict:
+        prompt = {
+            "observations": [asdict(item) for item in self.observations],
+            "assessment": self.assessment.to_payload(),
+            "spec_evidence": self.specification,
+            "required_observation_lines": sorted(self.required_lines()),
+        }
+        return {
+            "model": model,
+            "stream": False,
+            "think": False,
+            "format": SummarySelection.model_json_schema(),
+            "options": {"temperature": 0, **options},
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
+            ],
+        }
+
+    def select(self, answer: dict) -> SummarySelection:
+        if answer["done"] is not True:
+            raise SummaryError("invalid_response", "INCOMPLETE_GENERATION")
+        selection = SummarySelection.model_validate_json(answer["message"]["content"])
+        if selection.outcome != self.assessment.outcome:
+            raise SummaryError("invalid_response", "UNVERIFIED_SUMMARY_OUTCOME")
+        allowed = {item.line for item in self.observations}
+        if cause := self.assessment.nas_5gmm_cause:
+            allowed.add(cause.line)
+        if not self.required_lines() <= set(selection.observation_lines) <= allowed or (
+            selection.clause != self.specification["clause"]
+        ):
+            raise SummaryError("invalid_response", "UNVERIFIED_SUMMARY_REFERENCES")
+        return selection
+
+    def render(self, selection: SummarySelection) -> Explanation:
+        summary = OUTCOME_TEXT[self.assessment.outcome].format(line=self.assessment.observed_at)
+        if cause := self.assessment.nas_5gmm_cause:
+            summary += f"第 {cause.line} 行记录 NAS 5GMM 原因为{NAS_CAUSE_TEXT[cause.cause]}。"
+        if self.assessment.outcome == "authentication_failure_observed":
+            summary += "当前证据不足以确定根因。"
+        evidence = self.specification
+        summary += f"规范参考 TS {evidence['spec_id']} V{evidence['version']} §{evidence['clause']}。"
+        return Explanation(summary_zh=summary, observation_lines=sorted(set(selection.observation_lines)),
+                           clause=selection.clause)
+
+
 class OllamaClient:
     def __init__(self, http: httpx2.AsyncClient, base_url: str, model: str):
         self.http = http
@@ -63,45 +128,13 @@ class OllamaClient:
     async def summarize(
         self, observations: list[Observation], assessment: RegistrationAssessment, evidence: ClauseEvidence,
     ) -> SummaryResult:
+        context = SummaryContext(observations, assessment, evidence.model_dump())
         try:
-            response = await self.http.get(f"{self.base_url}/api/tags", timeout=5)
-            response.raise_for_status()
-            available_models = response.json()["models"]
-            if not isinstance(available_models, list):
-                return SummaryResult("invalid_response", error="INVALID_MODEL_LIST")
-            selected = next((item for item in available_models if isinstance(item, dict)
-                             and item.get("name", item.get("model")) == self.model), None)
-            if selected is None:
-                return SummaryResult("unavailable", error="LOCAL_MODEL_NOT_INSTALLED")
-            if (selected.get("remote_host") or selected.get("remote_model")
-                    or self.model.lower().endswith((":cloud", "-cloud"))):
-                return SummaryResult("unavailable", error="LOCAL_MODEL_REQUIRED")
-
-            required_lines = {assessment.observed_at}
-            if cause := assessment.nas_5gmm_cause:
-                required_lines.update((cause.failure_line, cause.line))
-            prompt = {
-                "observations": [asdict(obs) for obs in observations],
-                "assessment": assessment.to_payload(),
-                "spec_evidence": evidence.model_dump(),
-                "required_observation_lines": sorted(required_lines),
-            }
-            response = await self.http.post(f"{self.base_url}/api/chat", timeout=180, json={
-                "model": self.model,
-                "stream": False,
-                "think": False,
-                "format": SummarySelection.model_json_schema(),
-                "options": {"temperature": 0},
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": json.dumps(prompt, ensure_ascii=False)},
-                ],
-            })
-            response.raise_for_status()
-            answer = response.json()
-            if answer["done"] is not True:
-                return SummaryResult("invalid_response", error="INCOMPLETE_GENERATION")
-            selection = SummarySelection.model_validate_json(answer["message"]["content"])
+            await self.local_model()
+            answer = await self.chat(context.request(self.model), timeout=180)
+            selection = context.select(answer)
+        except SummaryError as exc:
+            return SummaryResult(exc.status, error=exc.code)
         except httpx2.HTTPStatusError as exc:
             return SummaryResult("unavailable", error=f"OLLAMA_HTTP_{exc.response.status_code}")
         except (httpx2.RequestError, OSError) as exc:
@@ -109,21 +142,27 @@ class OllamaClient:
         except (KeyError, TypeError, ValueError):
             return SummaryResult("invalid_response", error="INVALID_OLLAMA_RESPONSE")
 
-        if selection.outcome != assessment.outcome:
-            return SummaryResult("invalid_response", error="UNVERIFIED_SUMMARY_OUTCOME")
-        cited = set(selection.observation_lines)
-        allowed_lines = {obs.line for obs in observations}
-        if cause:
-            allowed_lines.add(cause.line)
-        if not required_lines <= cited <= allowed_lines or selection.clause != evidence.clause:
-            return SummaryResult("invalid_response", error="UNVERIFIED_SUMMARY_REFERENCES")
+        return SummaryResult("generated", explanation=context.render(selection))
 
-        summary = OUTCOME_TEXT[assessment.outcome].format(line=assessment.observed_at)
-        if cause:
-            summary += f"第 {cause.line} 行记录 NAS 5GMM 原因为{NAS_CAUSE_TEXT[cause.cause]}。"
-        if assessment.outcome == "authentication_failure_observed":
-            summary += "当前证据不足以确定根因。"
-        summary += f"规范参考 TS {evidence.spec_id} V{evidence.version} §{evidence.clause}。"
-        return SummaryResult("generated", explanation=Explanation(
-            summary_zh=summary, observation_lines=sorted(cited), clause=evidence.clause,
-        ))
+    async def local_model(self) -> dict:
+        response = await self.http.get(f"{self.base_url}/api/tags", timeout=5)
+        response.raise_for_status()
+        available = response.json()["models"]
+        if not isinstance(available, list):
+            raise SummaryError("invalid_response", "INVALID_MODEL_LIST")
+        selected = next((item for item in available if isinstance(item, dict)
+                         and item.get("name", item.get("model")) == self.model), None)
+        if selected is None:
+            raise SummaryError("unavailable", "LOCAL_MODEL_NOT_INSTALLED")
+        if (selected.get("remote_host") or selected.get("remote_model")
+                or self.model.lower().endswith((":cloud", "-cloud"))):
+            raise SummaryError("unavailable", "LOCAL_MODEL_REQUIRED")
+        return selected
+
+    async def chat(self, payload: dict, *, timeout: float) -> dict:
+        response = await self.http.post(f"{self.base_url}/api/chat", timeout=timeout, json=payload)
+        response.raise_for_status()
+        answer = response.json()
+        if not isinstance(answer, dict):
+            raise SummaryError("invalid_response", "INVALID_OLLAMA_RESPONSE")
+        return answer

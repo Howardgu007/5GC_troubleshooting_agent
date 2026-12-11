@@ -71,6 +71,18 @@ def migrate(
             conn.execute(sql.SQL("""
                 GRANT SELECT, INSERT ON agent_runs.report_versions, agent_runs.report_evidence TO {}
             """).format(worker))
+            conn.execute(sql.SQL("""
+                GRANT SELECT ON agent_runs.model_budget_windows TO {}
+            """).format(worker))
+            conn.execute(sql.SQL("""
+                GRANT UPDATE (overrun_at) ON agent_runs.model_budget_windows TO {}
+            """).format(worker))
+            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.model_calls TO {}").format(worker))
+            conn.execute(sql.SQL("GRANT SELECT, INSERT ON agent_runs.usage_events TO {}").format(worker))
+            conn.execute(sql.SQL("""
+                GRANT UPDATE (state, input_tokens, output_tokens, provider_request_id, selection, reason,
+                    dispatched_at, finished_at, lease_until) ON agent_runs.usage_events TO {}
+            """).format(worker))
         if reviewer_role is not None:
             reviewer = sql.Identifier(reviewer_role)
             conn.execute(sql.SQL("GRANT USAGE ON SCHEMA agent_runs TO {}").format(reviewer))

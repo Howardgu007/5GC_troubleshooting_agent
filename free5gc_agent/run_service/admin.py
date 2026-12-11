@@ -3,7 +3,9 @@
 import argparse
 import json
 import os
+from datetime import date
 from pathlib import Path
+from uuid import UUID
 
 import psycopg
 from pydantic import TypeAdapter
@@ -12,6 +14,7 @@ from ..case_input import LOG_ORIGINS, read_case
 from ..registration import load_registration_trace
 from .access import CASE_ROLES, CaseNotVisibleError, change_case_grant
 from .migrate import migrate
+from .model_usage import model_usage, set_model_budget
 from .models import Identity, Name, Revision
 from .store import InputRevisionConflictError, register_case_input
 
@@ -36,6 +39,15 @@ def main() -> int:
         grant.add_argument("--case-id", required=True)
         grant.add_argument("--actor", required=True, help="Subject receiving or losing the case role.")
         grant.add_argument("--role", required=True, choices=CASE_ROLES)
+    for action in ("set-model-budget", "model-usage"):
+        budget = commands.add_parser(action)
+        budget.add_argument("--tenant", required=True)
+        budget.add_argument("--utc-day", required=True, type=date.fromisoformat)
+        if action == "set-model-budget":
+            budget.add_argument("--limit-tokens", required=True, type=int)
+            budget.add_argument("--actor", required=True)
+        else:
+            budget.add_argument("--run-id", type=UUID)
     args = parser.parse_args()
     dsn = os.environ.get("AGENT_RUN_ADMIN_DSN")
     if not dsn:
@@ -60,6 +72,14 @@ def main() -> int:
                 }
             digest = register_case_input(dsn, identity, case.case_id, revision, payload)
             print(json.dumps({"case_id": case.case_id, "input_revision": revision, "input_sha256": digest}))
+        elif args.action == "set-model-budget":
+            identity = Identity(tenant_id=args.tenant, actor_id=args.actor)
+            set_model_budget(dsn, identity.tenant_id, args.utc_day, args.limit_tokens, identity.actor_id)
+            print(json.dumps({"tenant_id": identity.tenant_id, "budget_day_utc": args.utc_day.isoformat(),
+                              "limit_tokens": args.limit_tokens}))
+        elif args.action == "model-usage":
+            tenant = TypeAdapter(Name).validate_python(args.tenant)
+            print(json.dumps(model_usage(dsn, tenant, args.utc_day, args.run_id)))
         else:
             identity = Identity(tenant_id=args.tenant, actor_id=args.actor)
             case_id = TypeAdapter(Name).validate_python(args.case_id)

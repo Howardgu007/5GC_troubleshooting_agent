@@ -5,6 +5,7 @@ import json
 import os
 import time
 from pathlib import Path
+from uuid import UUID
 
 import psycopg
 from pydantic import TypeAdapter
@@ -13,6 +14,8 @@ from ..spec_mcp import endpoint
 from .evidence_collection import (
     Collection, EvidenceSources, collect_history, collect_source, collect_spec, from_log, log_assessment,
 )
+from .model_run import ModelProfile, summarize_run
+from .model_usage import ModelUsageStore
 from .models import Name
 from .report_store import ReportStore
 from .review import review_once
@@ -86,11 +89,29 @@ def run_once(store: WorkerStore, sources: EvidenceSources | None = None) -> dict
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--once", action="store_true", help="Process at most one queued step or report review.")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--once", action="store_true", help="Process at most one queued step or report review.")
+    operation.add_argument("--summarize-run", type=UUID, help="Attempt one budgeted summary for an audited Run.")
+    parser.add_argument("--report-version", type=int)
     parser.add_argument("--poll-seconds", type=float, default=1.0)
     args = parser.parse_args()
     if not 0.1 <= args.poll_seconds <= 60:
         parser.error("--poll-seconds must be between 0.1 and 60.")
+    if args.summarize_run is None and args.report_version is not None:
+        parser.error("--report-version requires --summarize-run.")
+    if args.summarize_run is not None:
+        if args.report_version is None or not 1 <= args.report_version <= 2147483647:
+            parser.error("Set --report-version to a positive report version.")
+        try:
+            tenant = TypeAdapter(Name).validate_python(os.environ["AGENT_RUN_TENANT_ID"])
+            model_store = ModelUsageStore(os.environ["AGENT_RUN_WORKER_DSN"], tenant)
+            profile = ModelProfile.from_environment()
+        except KeyError as exc:
+            parser.error(f"Set {exc.args[0]} for the Worker.")
+        except (ValueError, argparse.ArgumentTypeError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(summarize_run(model_store, args.summarize_run, args.report_version, profile)))
+        return 0
     try:
         store = WorkerStore(
             os.environ["AGENT_RUN_WORKER_DSN"],

@@ -362,6 +362,57 @@ python -B -m unittest discover -s tests_integration -p test_run_jwks.py -v
 The JWKS suite also runs a local HTTPS issuer with generated keys to cover
 rotation, timeouts, cache expiry, authorization and recovery.
 
+### Summarize a Run under a model budget
+
+Use an existing Run whose latest report passed evidence review. The worker
+can explicitly request an optional Ollama summary for that report version.
+The API report remains available while the model runs or the summary degrades.
+
+Apply migration 006 with the existing administrator, API, worker and reviewer
+roles. Set the tenant's UTC-day budget using `AGENT_RUN_ADMIN_DSN`:
+
+```bash
+day=$(date -u +%F)
+python -m free5gc_agent.run_service.admin set-model-budget \
+  --tenant demo --actor budget-admin --utc-day "$day" --limit-tokens 4480
+```
+
+With `AGENT_RUN_WORKER_DSN` configured, use a local model and its installed
+digest from Ollama's `/api/tags`. Set limits validated for that model and
+deployment. This example reserves 2,240 tokens before sending each attempt.
+
+```bash
+export AGENT_RUN_TENANT_ID=demo
+export AGENT_RUN_MODEL_URL=http://127.0.0.1:11434
+export AGENT_RUN_MODEL_TAG=qwen3.5:9b
+export AGENT_RUN_MODEL_DIGEST='<installed-model-digest>'
+export AGENT_RUN_MODEL_CONTEXT_TOKENS=2048
+export AGENT_RUN_MODEL_OUTPUT_TOKENS=192
+export AGENT_RUN_MODEL_TIMEOUT_SECONDS=120
+python -m free5gc_agent.run_service.worker --summarize-run "$RUN_ID" --report-version 1
+python -m free5gc_agent.run_service.admin model-usage --tenant demo --utc-day "$day"
+```
+
+Replace `RUN_ID` and the report version with the audited Run and its current
+report version. A worker reserves the configured context and output limits
+before generation. The ledger settles Ollama's reported input and output
+counts and keeps a separate hold if a dispatched request has unknown usage.
+Replaying a settled summary for the same report reuses its recorded result.
+A later controlled attempt checks expired reservations before sending. The
+administrator's report shows confirmed input and output, active reservations
+and unknown holds, with a per-Run and model breakdown. A reported overrun
+blocks new attempts in that day's window.
+
+Exercise the budget and crash paths using the isolated PostgreSQL test DSN:
+
+```bash
+python -B -m unittest discover -s tests_integration -p test_run_model_usage.py -v
+```
+
+The default tests use a local HTTP model fixture. For the real-model test,
+set `AGENT_RUN_REAL_OLLAMA_URL`, `AGENT_RUN_REAL_OLLAMA_TAG`, and
+`AGENT_RUN_REAL_OLLAMA_DIGEST`, then add `-k C_M08` to the command.
+
 ### Exercise the Kong HTTPS gateway
 
 The [Compose test topology](deploy/kong/compose.yaml) publishes only Kong's
