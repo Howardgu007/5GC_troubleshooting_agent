@@ -141,6 +141,14 @@ jobs:
           # Match the image's non-root user for these disposable Git fixtures.
           sudo chown -R 10001:10001 local_db/b7/free5gc.git local_db/b7/amf.git
           python -B -m unittest discover -s tests_integration -p test_run_e2e.py -v
+      - name: Kong HTTPS gateway acceptance with the official sources
+        env:
+          AGENT_IMAGE: b7-agent:${{ github.sha }}
+          KONG_B7_SPEC_CHECKOUT: ${{ github.workspace }}/spec-service
+          KONG_B7_SPEC_CATALOG: ${{ runner.temp }}/b7-spec
+          AGENT_RUN_B7_FREE5GC_REPO: ${{ github.workspace }}/local_db/b7/free5gc.git
+          AGENT_RUN_B7_AMF_REPO: ${{ github.workspace }}/local_db/b7/amf.git
+        run: bash deploy/kong/smoke.sh --official
       - name: Show MCP diagnostics on failure
         if: failure()
         run: cat "$RUNNER_TEMP/b7-mcp.log" 2>/dev/null || true
