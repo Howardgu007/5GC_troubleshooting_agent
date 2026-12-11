@@ -145,10 +145,10 @@ def hold(dsn, run_id):
     return claim.lease_epoch
 
 
-def seed_ledger(dsn, run_ids):
+def seed_ledger(dsn, run_ids, states=("reported", "unknown", "expired", "dispatched")):
     store = ModelUsageStore(dsn, TENANT)
     ids = []
-    for run_id, state in zip(run_ids, ("reported", "unknown", "expired", "dispatched"), strict=True):
+    for run_id, state in zip(run_ids, states, strict=True):
         target = store.target(UUID(run_id), 1)
         assert target is not None
         # Stable metadata for held states. The post-backup case uses true local HTTP, below.
@@ -227,7 +227,7 @@ def gap_model(dsn, run_id):
 
 def main():
     action, *args = sys.argv[1:]
-    if action in ("advance", "hold", "claim-probe", "review", "seed-ledger", "gap-model", "model-disabled"):
+    if action in ("advance", "hold", "claim-probe", "review", "seed-ledger", "seed-unknown", "gap-model", "model-disabled"):
         worker = os.environ["AGENT_RUN_WORKER_DSN"]
         if action == "advance":
             return advance(worker, args[0], int(args[1]))
@@ -240,6 +240,8 @@ def main():
             return review_once(ReportStore(worker), TENANT, worker_sources())
         if action == "seed-ledger":
             return seed_ledger(worker, args)
+        if action == "seed-unknown":
+            return seed_ledger(worker, args, ("unknown",))
         if action == "model-disabled":
             return summarize_run(ModelUsageStore(worker, TENANT), UUID(args[0]), 1, None)
         return gap_model(worker, args[0])
