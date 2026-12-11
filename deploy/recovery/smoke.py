@@ -9,12 +9,12 @@ from pathlib import Path
 import sys
 import tempfile
 
-from archive import Archive, RestoreRefused
-
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parents[1]))
+from deploy.kong.smoke import Lab, OFFICIAL_INPUTS, REQUEST, ROOT, expect, run, wait_for  # noqa: E402
+from deploy.recovery.archive import Archive, RestoreRefused  # noqa: E402
+
 KONG = HERE.parent / "kong"
-sys.path.insert(0, str(KONG))
-from smoke import Lab, OFFICIAL_INPUTS, REQUEST, ROOT, expect, run, wait_for  # noqa: E402
 
 
 DOMAINS = {"log", "spec", "source", "history"}

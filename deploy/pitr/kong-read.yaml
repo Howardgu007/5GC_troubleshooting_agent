@@ -1,0 +1,15 @@
+_format_version: "3.0"
+_transform: true
+
+services:
+  - name: run-api
+    url: http://run-api:8080
+    retries: 0
+    routes:
+      - name: recovery-read
+        hosts: [run.localhost]
+        protocols: [https]
+        methods: [GET]
+        paths: ['~/v1/runs/[0-9a-fA-F-]{36}(?:/reports/\d+)?\z']
+        strip_path: false
+        path_handling: v0

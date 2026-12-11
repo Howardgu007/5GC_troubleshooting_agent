@@ -494,7 +494,38 @@ The drill exercises this recovery order:
    empty target.
 
 Results describe recovery of the synthetic workload on PostgreSQL 17.
-Production backup cadence, WAL/PITR and cutover use separate acceptance.
+Production backup cadence and cutover use separate acceptance.
+
+### Drill PostgreSQL WAL point-in-time recovery
+
+Use the same official-source inputs, tools, and optional `AGENT_IMAGE` as
+the logical restore drill. From the repository root, run this in Linux or WSL:
+
+```bash
+bash deploy/pitr/smoke.sh
+```
+
+The drill accepts a synthetic Run during `pg_basebackup`, verifies the base
+with `pg_verifybackup`, and publishes WAL to a disposable archive volume.
+It exercises an archiver outage and retries, rejects a corrupt base, and
+checks that a target missing required WAL fails before the named point.
+Physical recovery copies into separate data volumes with separate containers
+and networks. These copies share the source's PostgreSQL system identifier.
+The base and archive volumes are read-only in the recovery projects.
+
+The selected target pauses at a named restore point while application
+services are fenced. The drill checks the restored Run and report and
+confirms that a later Run and model attempt are outside the recovery point.
+It ends recovery on a new timeline, reapplies the known revocation, and
+opens an HTTPS route for authenticated reads. The route rejects submissions
+and the Worker and model gates remain closed for unresolved effects. A
+second paused target verifies the latest available recovery point.
+
+Output includes WAL checksums, the selected rollback distance, the observed
+archive recovery-point gap, and times to pause and to verify an authorized
+read. The retention tests use a dry-run plan for fixture chains. The drill
+removes its Compose resources on exit. Production archive storage, retention,
+credentials, schedules, and failover remain deployment decisions.
 
 ### Run a case with or without an AMF attachment
 
