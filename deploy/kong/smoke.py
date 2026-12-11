@@ -124,12 +124,12 @@ class Lab:
         for path in (key, certificate):
             path.chmod(0o444)
 
-    def token(self, actor, *, expiry=None, audience=AUDIENCE):
+    def token(self, actor, *, expiry=None, audience=AUDIENCE, tenant=TENANT):
         def encode(data):
             return base64.urlsafe_b64encode(data).rstrip(b"=")
 
         head = {"alg": "RS256", "typ": "at+jwt", "kid": KEY_ID}
-        claims = {"iss": ISSUER, "aud": audience, "tenant_id": TENANT, "sub": actor,
+        claims = {"iss": ISSUER, "aud": audience, "tenant_id": tenant, "sub": actor,
                   "exp": int(time.time()) + 900 if expiry is None else expiry}
         signing_input = b".".join(encode(json.dumps(part, separators=(",", ":")).encode()) for part in (head, claims))
         signature = run(["openssl", "dgst", "-sha256", "-sign", str(self.directory / "token.key")],

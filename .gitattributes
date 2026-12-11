@@ -1,3 +1,4 @@
 deploy/smoke.sh text eol=lf
 deploy/kong/smoke.sh text eol=lf
+deploy/recovery/smoke.sh text eol=lf
 free5gc_agent/run_service/migrations/*.sql text eol=lf
