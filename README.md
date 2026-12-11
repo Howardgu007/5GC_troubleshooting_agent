@@ -456,6 +456,46 @@ The lab uses a single gateway with local per-IP counters, a private HTTP
 upstream, and a local issuer fixture in JWKS mode. Real issuer integration,
 cross-host upstream TLS and shared quotas have their own acceptance requirements.
 
+### Drill a PostgreSQL backup and restore
+
+The recovery drill uses disposable PostgreSQL 17 source and target instances,
+synthetic case data, and the same four read-only official-source inputs as the
+[Kong official-source test](#exercise-the-kong-https-gateway). Use Linux or WSL
+with Docker, Docker Compose, Git, Python 3 and OpenSSL. From the repository root,
+set those four absolute input paths and run the drill:
+
+```bash
+bash deploy/recovery/smoke.sh
+```
+
+The script builds an Agent image unless `AGENT_IMAGE` names an existing image
+of this checkout. GitHub Actions reuses the tested B7 image. The recovery
+command creates its own Compose projects and volumes and removes them on exit.
+It emits the archive checksum, coverage marker, and observed recovery-point
+and readiness times. PostgreSQL archives and fixture credentials are held in
+temporary storage for the drill.
+
+The drill exercises this recovery order:
+
+1. Fence the source write services, capture the last verified marker, and
+   create and hash a PostgreSQL custom-format archive.
+2. Verify the archive and the empty destination's distinct PostgreSQL system
+   identifier. Restore in one transaction, skipping source ownership and
+   grants. Provision destination roles and reapply the matching Agent grants
+   after validating recorded migration checksums.
+3. Compare the restored records and reconnect read-only evidence sources.
+   Check authenticated and revoked reads, retry a known submission, and
+   resume a leased task from its last committed checkpoint.
+4. For the post-backup gap, use the independent fixture journal to identify
+   missing submissions, revocations and model attempts. Keep the write and
+   model gates closed for unresolved effects. Reapply the known revocation
+   before opening the read probe. If archive verification or restoration
+   fails, keep the destination isolated and retry the intact archive on an
+   empty target.
+
+Results describe recovery of the synthetic workload on PostgreSQL 17.
+Production backup cadence, WAL/PITR and cutover use separate acceptance.
+
 ### Run a case with or without an AMF attachment
 
 ```bash

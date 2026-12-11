@@ -149,6 +149,14 @@ jobs:
           AGENT_RUN_B7_FREE5GC_REPO: ${{ github.workspace }}/local_db/b7/free5gc.git
           AGENT_RUN_B7_AMF_REPO: ${{ github.workspace }}/local_db/b7/amf.git
         run: bash deploy/kong/smoke.sh --official --jwks
+      - name: Restore a PostgreSQL backup into an isolated instance
+        env:
+          AGENT_IMAGE: b7-agent:${{ github.sha }}
+          KONG_B7_SPEC_CHECKOUT: ${{ github.workspace }}/spec-service
+          KONG_B7_SPEC_CATALOG: ${{ runner.temp }}/b7-spec
+          AGENT_RUN_B7_FREE5GC_REPO: ${{ github.workspace }}/local_db/b7/free5gc.git
+          AGENT_RUN_B7_AMF_REPO: ${{ github.workspace }}/local_db/b7/amf.git
+        run: bash deploy/recovery/smoke.sh
       - name: Show MCP diagnostics on failure
         if: failure()
         run: cat "$RUNNER_TEMP/b7-mcp.log" 2>/dev/null || true
