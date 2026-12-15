@@ -1,9 +1,70 @@
 # free5GC Troubleshooting Agent
 
-A 5G core-network troubleshooting agent for **UE registration cases**. It takes a case
-description with an optional AMF log, retrieves a pinned **3GPP** clause through **MCP**,
-and reports observed events, normative evidence, optional commit-pinned AMF code
-references, historical case context, and the next evidence to collect.
+## Dynamic investigation V0
+
+This branch adds a local API and PostgreSQL Worker for investigating versioned cases.
+One planner receives observations from authorized, read-only case materials and proposes
+the next action. The Worker validates the action and records plans, attempts, evidence
+and candidate reports. The registration CLI below remains a separate compatibility entry point.
+
+Install the investigation runtime in an isolated Python environment:
+
+~~~text
+python -m pip install ".[investigation]"
+~~~
+
+Use an isolated PostgreSQL database. Set `AMF_INVESTIGATION_DSN`, `AMF_INVESTIGATION_OLLAMA_ORIGIN`
+(a loopback origin such as `http://127.0.0.1:11434`), `AMF_INVESTIGATION_MODEL`,
+and `AMF_INVESTIGATION_MODEL_DIGEST` (the installed model's full SHA-256 digest).
+For the API, set `AMF_INVESTIGATION_ACTORS` to a JSON map from a local bearer credential
+of 24–256 characters to `{"tenant":"sandbox","user":"operator"}`. Use separate roles and
+credentials for schema migration and runtime access. The runtime requires read and write
+access to the `agent_investigation` tables.
+
+~~~text
+python -m free5gc_agent.investigation migrate
+python -m free5gc_agent.investigation serve
+python -m free5gc_agent.investigation work
+~~~
+
+Run the API and Worker in separate terminals. The API listens on `127.0.0.1:8790`.
+`AMF_INVESTIGATION_LIMITS` can override positive integer limits such as `max_live_runs`,
+`max_plans` or `run_seconds` using JSON.
+
+1. Submit a JSON snapshot to `POST /v1/investigation-cases` with the bearer credential.
+   Supply a `description`, `source_revision`, and optionally a `label` and `materials`.
+   Each material has a `material_id`, `domain` (`log`, `source` or `history`), `locator`, and `text`.
+   Use synthetic or approved, redacted inputs for this stage.
+2. Submit the returned `case_id` and `revision_id` to `POST /v1/investigations`, with an
+   `Idempotency-Key` header. Poll `GET /v1/investigations/{run_id}`.
+3. Retrieve `/report` or `/replay` under that Run. For a request for more evidence,
+   append a revision at `POST /v1/investigation-cases/{case_id}/revisions` using
+   `expected_parent_revision` and the updated `snapshot`. Start a successor with
+   the new `revision_id`, `prior_run_id`, and a new idempotency key.
+
+V0 currently searches only the sealed materials in each case. Reports contain candidate
+hypotheses and gaps. Approved specification lookup, automatic confirmation, real Jira
+intake and diagnostic accuracy evaluation have separate implementation and validation
+requirements. A model dispatch with unknown usage retains its capacity reservation in
+this stage; recovery of those reservations needs an operator reconciliation path.
+
+For a scripted-planner development check, install `httpx` for FastAPI's test client and set
+`AMF_INVESTIGATION_TEST_DSN` to a disposable PostgreSQL database, then run:
+
+~~~text
+python -B -m unittest discover -s tests_integration -p test_v0_investigation.py -v
+~~~
+
+With the local model settings above, run `python -B -m tests_integration.smoke_local_planner`
+to check the model adapter on paired synthetic observations. This check runs separately
+from the PostgreSQL integration tests.
+
+## Registration CLI
+
+A 5G core-network troubleshooting agent: it parses **AMF logs**, queries the governing
+**3GPP Release-17 specification** clauses through the spec service's **MCP** interface,
+and produces a report that separates observed facts, spec expectations, and honest
+"not enough evidence" gaps.
 
 ## Architecture
 
