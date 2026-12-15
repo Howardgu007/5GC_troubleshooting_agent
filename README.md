@@ -1,101 +1,164 @@
 # free5GC Troubleshooting Agent
 
-## Dynamic investigation V0
+Use the project to investigate AMF incidents and trace what a report relies on.
+The repository ships a local dynamic investigation runtime and two registration
+replay entry points. Each has its own input contract and report semantics.
 
-This branch adds a local API and PostgreSQL Worker for investigating versioned cases.
-One planner receives observations from authorized, read-only case materials and proposes
-the next action. The Worker validates the action and records plans, attempts, evidence
-and candidate reports. The registration CLI below remains a separate compatibility entry point.
-
-Install the investigation runtime in an isolated Python environment:
-
-~~~text
-python -m pip install ".[investigation]"
-~~~
-
-Use an isolated PostgreSQL database. Set `AMF_INVESTIGATION_DSN`, `AMF_INVESTIGATION_OLLAMA_ORIGIN`
-(a loopback origin such as `http://127.0.0.1:11434`), `AMF_INVESTIGATION_MODEL`,
-and `AMF_INVESTIGATION_MODEL_DIGEST` (the installed model's full SHA-256 digest).
-For the API, set `AMF_INVESTIGATION_ACTORS` to a JSON map from a local bearer credential
-of 24–256 characters to `{"tenant":"sandbox","user":"operator"}`. Use separate roles and
-credentials for schema migration and runtime access. The runtime requires read and write
-access to the `agent_investigation` tables.
-
-~~~text
-python -m free5gc_agent.investigation migrate
-python -m free5gc_agent.investigation serve
-python -m free5gc_agent.investigation work
-~~~
-
-Run the API and Worker in separate terminals. The API listens on `127.0.0.1:8790`.
-`AMF_INVESTIGATION_LIMITS` can override positive integer limits such as `max_live_runs`,
-`max_plans` or `run_seconds` using JSON.
-
-1. Submit a JSON snapshot to `POST /v1/investigation-cases` with the bearer credential.
-   Supply a `description`, `source_revision`, and optionally a `label` and `materials`.
-   Each material has a `material_id`, `domain` (`log`, `source` or `history`), `locator`, and `text`.
-   Use synthetic or approved, redacted inputs for this stage.
-2. Submit the returned `case_id` and `revision_id` to `POST /v1/investigations`, with an
-   `Idempotency-Key` header. Poll `GET /v1/investigations/{run_id}`.
-3. Retrieve `/report` or `/replay` under that Run. For a request for more evidence,
-   append a revision at `POST /v1/investigation-cases/{case_id}/revisions` using
-   `expected_parent_revision` and the updated `snapshot`. Start a successor with
-   the new `revision_id`, `prior_run_id`, and a new idempotency key.
-
-V0 currently searches only the sealed materials in each case. Reports contain candidate
-hypotheses and gaps. Approved specification lookup, automatic confirmation, real Jira
-intake and diagnostic accuracy evaluation have separate implementation and validation
-requirements. A model dispatch with unknown usage retains its capacity reservation in
-this stage; recovery of those reservations needs an operator reconciliation path.
-
-For a scripted-planner development check, install `httpx` for FastAPI's test client and set
-`AMF_INVESTIGATION_TEST_DSN` to a disposable PostgreSQL database, then run:
-
-~~~text
-python -B -m unittest discover -s tests_integration -p test_v0_investigation.py -v
-~~~
-
-The `run` extra installs the private Run API below. To use both runtimes in one environment,
-install `".[run,investigation]"`. CI installs both extras from a built wheel, checks migration
-resources for both runtimes, and runs the V0 tests against a separate PostgreSQL service.
-The Docker image installs both extras and keeps the registration CLI as its default entry point.
-
-With the local model settings above, run `python -B -m tests_integration.smoke_local_planner`
-to check the model adapter on paired synthetic observations. This check runs separately
-from the PostgreSQL integration tests.
-
-## Registration CLI
-
-A 5G core-network troubleshooting agent: it parses **AMF logs**, queries the governing
-**3GPP Release-17 specification** clauses through the spec service's **MCP** interface,
-and produces a report that separates observed facts, spec expectations, and honest
-"not enough evidence" gaps.
+| Entry point | How it runs | Output |
+| --- | --- | --- |
+| [Dynamic investigation V0](#dynamic-investigation-v0) | JSON case revisions enter a local API. A PostgreSQL-backed Worker runs an observation-driven planning loop over supplied materials. | Candidate report with evidence and gaps, plus a replay of recorded attempts. |
+| [Registration CLI](#registration-cli) | One local registration log or case JSON, with optional attachments and evidence lookups. | A JSON report on stdout. The test image runs this CLI by default. |
+| [Registration Run API](#persist-a-run-and-collect-evidence-in-the-local-test-api) | A separately registered, versioned input goes through a fixed registration workflow at `/v1/runs`. | PostgreSQL-backed evidence, reference review and versioned reports. |
 
 ## Architecture
 
 ```mermaid
-flowchart TD
-    I["Case JSON with optional AMF log, or direct log"] --> V{"Inputs valid?"}
-    V -->|No| X["Input error on stderr"]
-    V -->|Yes| L["Parse one UE attempt when a log is supplied"]
-    L --> S["Request the pinned clause through 3GPP MCP"]
-    S --> R["Build report with observations, spec lookup and gaps"]
-    R --> M{"Log and clause present, model configured?"}
-    M -->|Yes| O["Validate Ollama citation selection"]
-    M -->|No| C["Attach case and log metadata in case mode"]
-    O --> C
-    C --> G["Add verified AMF source if configured"]
-    G --> H["Add ranked historical cases if configured"]
-    H --> P["Emit JSON report on stdout"]
+flowchart TB
+    subgraph V0["Dynamic investigation V0"]
+        Case["Case snapshot JSON"] --> V0API["Loopback Investigation API"]
+        V0API --> V0DB[("PostgreSQL: agent_investigation")]
+        V0Worker["Investigation Worker<br/>validates plans and searches sealed materials"] <-->|"tasks, state and reports"| V0DB
+    end
+    LocalPlanner["Local Ollama"] <-->|"context and plan"| V0Worker
+
+    subgraph Registration["Registration replay"]
+        Files["Case JSON or one AMF log slice"] --> CLI["Registration CLI"]
+        CLI --> Json["JSON report"]
+        Input["Pre-registered case revision"] --> RunAPI["Private Run API"]
+        RunAPI --> RunDB[("PostgreSQL: agent_runs")]
+        RunWorker["Run Worker<br/>fixed evidence steps and reference review"] <-->|"checkpoints, evidence and report versions"| RunDB
+    end
+    CLI -->|"pinned clause"| MCP["3GPP spec service via MCP"]
+    RunWorker -->|"pinned clause and reference review"| MCP
+    CLI -.->|"optional cited summary"| LocalPlanner
+    RunWorker -.->|"optional budgeted summary"| LocalPlanner
+    CLI --> Sources["Local Git and historical JSONL"]
+    RunWorker --> Sources
 ```
 
-The 3GPP spec service is a separate repository
-([`Howardgu007/3gpp_spec_downloader`](https://github.com/Howardgu007/3gpp_spec_downloader))
-and is consumed here only through its **MCP** interface.
+Both PostgreSQL schemas belong to separate runtimes. The registration paths
+query the separately maintained [3GPP specification service](https://github.com/Howardgu007/3gpp_spec_downloader)
+through MCP. V0 takes case snapshots directly and searches their supplied text.
+The [hybrid registration experiment](free5gc_agent/hybrid_registration.py) and
+[retrieval evaluations](rag-eval/README.md) have separate entry points.
 
-> This repository also hosts the retrieval-layer experiments (hybrid BM25 + dense + RRF)
-> and their evaluation in [`rag-eval/`](rag-eval/) — see
-> [`rag-eval/README.md`](rag-eval/README.md).
+## Dynamic investigation V0
+
+The planner receives the case description, available material domains and
+recorded observations. It can update objectives and evidence-linked hypotheses
+and propose one of three actions. It can `search`, `request_input` or `finish`. The Worker validates
+the structured plan, objective and evidence references, and applies the run's
+step, time and token limits. Its read-only search uses case-insensitive
+substring matching in the selected domain. The next plan sees the recorded
+observation and can choose a different action. Registration examples exercise
+individual capabilities. The V0 action contract applies across procedures.
+
+```mermaid
+sequenceDiagram
+    actor Operator
+    participant API as V0 API
+    participant DB as PostgreSQL
+    participant Worker as Investigation Worker
+    participant Model as Loopback Ollama
+    participant Search as Search sealed material
+    Operator->>API: Submit case snapshot
+    API->>DB: Seal snapshot as a case revision
+    API-->>Operator: Return case and revision IDs
+    Operator->>API: Start investigation for that revision
+    API->>DB: Persist run manifest and initial plan task
+    API-->>Operator: Return run ID
+    loop While the run can advance
+        Worker->>DB: Claim leased task and load state
+        Worker->>Model: Send case context and recorded observations
+        Model-->>Worker: Propose objectives, hypotheses and one action
+        Worker->>Worker: Validate plan, reference scope and limits
+        alt Valid search
+            Worker->>DB: Commit plan and queue search
+            Worker->>DB: Claim leased search task
+            Worker->>Search: Search text in the pinned revision
+            Search-->>Worker: Matches or an explicit gap
+            Worker->>DB: Commit observation and queue next plan
+        else Request input, finish or stop
+            Worker->>DB: Save report and reason or clarification
+        end
+    end
+    Operator->>API: Read run, report or replay
+    API->>DB: Read records scoped to the case owner
+    API-->>Operator: Return persisted result
+```
+
+The local API uses configured bearer credentials and scopes case access to
+the mapped tenant and owner. A run pins the case revision, planner binding,
+tool version and limits. PostgreSQL holds the queue and replay state. An
+unknown model outcome stops the run and retains its usage reservation.
+Reconciliation of those reservations remains open. Reports carry
+`candidate`, `undetermined` or `needs_human_review` per objective.
+Approved-spec MCP, Jira intake, automatic root-cause confirmation and
+diagnostic accuracy evaluation remain outside the V0 implementation.
+
+### Run the local investigation API and Worker
+
+Install the runtime in an isolated Python 3.11+ environment.
+
+```bash
+python -m pip install ".[investigation]"
+```
+
+Use a disposable PostgreSQL database. Set `AMF_INVESTIGATION_DSN` to the
+migration role's connection string before `migrate`. For `serve` and `work`,
+use a runtime role with schema usage and read/write access to the
+`agent_investigation` tables. Both processes require
+`AMF_INVESTIGATION_OLLAMA_ORIGIN` (a loopback HTTP origin such as
+`http://127.0.0.1:11434`), `AMF_INVESTIGATION_MODEL` (an installed local model
+tag) and `AMF_INVESTIGATION_MODEL_DIGEST` (the 64 lowercase hex characters
+from Ollama's `/api/tags`). For the API, set `AMF_INVESTIGATION_ACTORS` to a
+JSON map from local bearer credentials of 24–256 characters to actor entries
+such as `{"tenant":"sandbox","user":"operator"}`.
+
+```bash
+python -m free5gc_agent.investigation migrate
+# Run these two commands in separate terminals with the runtime settings.
+python -m free5gc_agent.investigation serve
+python -m free5gc_agent.investigation work
+```
+
+The API listens on `127.0.0.1:8790` by default. Assign matching limits to both
+processes through `AMF_INVESTIGATION_LIMITS`, which accepts JSON overrides
+such as `max_live_runs`, `max_plans` and `run_seconds`.
+
+1. With `Authorization: Bearer <token>`, submit a snapshot to
+   `POST /v1/investigation-cases`. Include `description`, `source_revision`,
+   and optionally `label` and `materials`. Each material has a `material_id`,
+   `domain` (`log`, `source` or `history`), `locator` and `text`. Use synthetic
+   or approved, redacted inputs.
+2. Submit the returned `case_id` and `revision_id` to
+   `POST /v1/investigations` with an `Idempotency-Key` header.
+   Poll `GET /v1/investigations/{run_id}` and read its `/report` or `/replay`.
+3. While the Run is awaiting input and still live, append a revision at
+   `POST /v1/investigation-cases/{case_id}/revisions` with an `Idempotency-Key`,
+   the `expected_parent_revision` and the full updated `snapshot`.
+   Start a successor with the new `revision_id`, `prior_run_id` and a new
+   investigation idempotency key.
+
+For a scripted-planner development check, install `httpx` and point
+`AMF_INVESTIGATION_TEST_DSN` at a disposable PostgreSQL database.
+
+```bash
+python -B -m unittest discover -s tests_integration -p test_v0_investigation.py -v
+```
+
+With the local model settings above, run `python -B -m tests_integration.smoke_local_planner`
+to exercise the planner on paired synthetic observations. That smoke runs
+outside the PostgreSQL worker loop.
+
+## Registration CLI
+
+The CLI validates its input, parses the supplied AMF log as one registration
+attempt, and requests a pinned TS 23.502 clause through MCP. When an installed
+Ollama model is selected and both the log and clause are available, it validates
+the model's citation selection and renders an explanation. Case mode can
+then attach commit-pinned AMF source and historical case evidence. The CLI
+writes the report to stdout.
 
 ## How evidence enters the report
 
@@ -136,27 +199,26 @@ Selected fields from the synthetic synchronization-failure case:
 }
 ```
 
-## Why provenance and versioning matter
+## Evidence provenance and applicability
 
-1. **Specifications evolve across releases** — the same clause number changes meaning
-   between versions. Citing the wrong release is worse than not citing at all.
-2. **Heavy cross-references** — the answer is often not in the clause you matched, but in
-   another spec it points to (e.g. "see TS 24.501").
-3. **Auditability** — every claim must trace back to a specific version and source
-   document.
-
-So the agent treats *versioned provenance* and *evidence separation* (observed vs spec vs
-inferred) as first-class, and degrades gracefully when a dependency is unavailable.
+Keep the 3GPP release and version, source commit, observed event and
+historical case applicability with their references. Registration paths
+retrieve the configured TS 23.502 clause directly. Cross-specification
+investigation remains a separate capability.
 
 ## Repository layout
 
-```
-free5gc_agent/   Agent: log parsing, MCP client, Ollama summary, retrieval experiments
-rag-eval/        Retrieval-layer evaluation: qrels, harness, ablation scripts, report
-examples/        Synthetic registration case, AMF logs, and curated public case summaries
-tests/           Unit tests
-specs/           Project specifications and design docs
-integrations/    Patches bridging the 3GPP spec service
+```text
+free5gc_agent/                 Registration CLI, source adapters and report audit
+free5gc_agent/investigation/   Dynamic investigation API, planner, worker and migrations
+free5gc_agent/run_service/     Persistent registration Run workflow and migrations
+deploy/                        Image smoke, Kong test topology and database recovery drills
+tests/                         Unit and fixture-based regression tests
+tests_integration/             PostgreSQL, official-source B7 and planner checks
+rag-eval/                      Retrieval experiments, frozen queries and replay scripts
+examples/                      Synthetic registration inputs and public case summaries
+specs/                         Requirements and design documents
+integrations/                  Patches for integration with the 3GPP spec service
 ```
 
 ## Getting started
@@ -165,7 +227,8 @@ Use Python 3.11+ and install the Agent with `python -m pip install -e .`.
 Start the 3GPP spec service with TS 23.502 V17.15.0 indexed for the commands below.
 The Agent defaults to `http://127.0.0.1:8765/mcp`. Use `--mcp-url` to select another
 endpoint and `--version` to select another indexed TS 23.502 version.
-A local Ollama model enables the optional case summary.
+A local Ollama model enables the optional case summary. To install both
+PostgreSQL runtimes in one environment, use `python -m pip install ".[run,investigation]"`.
 
 ### Run the test image
 
@@ -264,8 +327,8 @@ curl -i http://127.0.0.1:8080/v1/runs \
 
 The first request returns `202`. Follow its `Location` header with a GET to
 read the Run. Repeating the same request and key returns `200` with the
-same Run ID. Changing the request with that key returns `409`. The RAG
-specification is explicitly pinned at submission. For attached logs, register
+same Run ID. Changing the request with that key returns `409`. The TS 23.502
+version is explicitly pinned at submission. For attached logs, register
 the fixture from a path that will remain available to the investigation worker.
 
 Run the Worker in another shell with access to that same log path. For a
@@ -319,13 +382,13 @@ evidence and its affected claim summary is hidden. If the newest report was
 affected, the Worker picks up a new audit and saves another version. Continue
 the Worker or invoke it once more with `--once`.
 
-GitHub Actions runs the native PostgreSQL intake and recovery tests separately
-from the CLI unit tests. To repeat them against a dedicated disposable database, install
-`.[run]` and `httpx`, set `AGENT_RUN_TEST_DSN` to its administrator connection
-string and run:
+GitHub Actions runs the registration Run tests separately from the CLI and
+investigation V0 checks. To repeat the Run tests, install `.[run]` and `httpx`,
+set `AGENT_RUN_TEST_DSN` to the administrator connection string for a disposable
+database, then run the test suite.
 
 ```bash
-python -B -m unittest discover -s tests_integration -v
+python -B -m unittest discover -s tests_integration -p 'test_run_*.py' -v
 ```
 
 The [B7 acceptance test](tests_integration/test_run_e2e.py) starts an HTTP API
@@ -749,12 +812,20 @@ acceptance is unconfirmed, or the registration outcome is unknown.
 
 ## Validation and scope
 
-The [PR regression workflow](.github/workflows/ci.yml) runs on pull requests to
-`main` and pushes to `main` with Python 3.11 and 3.12. It uses repository
-fixtures for the four-domain audit, including a valid report, a wrong spec
-version, and a different AMF commit. It also replays the frozen historical
-queries and runs the historical retrieval comparison tests. These checks do
-not need Ollama, Milvus, upstream Git checkouts, or a live spec MCP service.
+The [CI workflow](.github/workflows/ci.yml) separates checks by runtime. It
+runs for pull requests to `main` and pushes to `main` and `test/run-e2e`.
+
+| Check | What it verifies | Inputs |
+| --- | --- | --- |
+| CLI and retrieval regression | Report contracts, evidence provenance, mismatch controls, and historical recall and applicability. | Python 3.11 and 3.12, repository fixtures and stubs, frozen historical queries. |
+| Installed wheel and V0 investigation | Both dependency extras and packaged SQL entry points, plus intake, action validation, missing evidence, leases and budget boundaries. | Wheel installed outside the checkout, disposable PostgreSQL 17, scripted planner. |
+| Registration Run and B7 | Persistence and reference review, native and container execution, Kong/JWKS, and isolated database recovery drills. | Disposable PostgreSQL 17. B7 uses a pinned 3GPP MCP catalog and pinned free5GC/AMF Git objects. |
+| Agent image smoke | Both installed migration resources and JSON degradation with MCP unavailable. | Bundled synthetic case in a network-isolated container. |
+
+The paired [local planner smoke](tests_integration/smoke_local_planner.py) is a
+separate model check. Diagnostic accuracy, confirmed root causes, fresh
+free5GC/UERANSIM captures and live Jira intake require their own acceptance
+evidence.
 
 ```bash
 python -m pip install .
@@ -762,14 +833,6 @@ python -B -m unittest discover -s tests -v
 python -B -m unittest discover -s rag-eval -p test_compare_history_retrieval.py -v
 python -B rag-eval/eval_history_cases.py
 ```
-
-The CLI is verified with synthetic cases, public free5GC log replays, and a local
-MCP backed by a pinned TS 23.502 catalog. The case replays use the structured report
-without Ollama. Legacy summary regression uses a local Ollama response stub.
-Commit-pinned source evidence is exercised with the synthetic AMF synchronization
-failure. Local historical case search is exercised with the bundled public case corpus
-and controlled applicability tests. Fresh free5GC and UERANSIM captures and live
-Jira/Confluence connectors are separate acceptance steps.
 
 Run the frozen historical search queries and the four-domain replay from the repository root.
 The replay uses the local MCP catalog with TS 23.502 V17.15.0 and the two Git
