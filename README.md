@@ -55,6 +55,11 @@ For a scripted-planner development check, install `httpx` for FastAPI's test cli
 python -B -m unittest discover -s tests_integration -p test_v0_investigation.py -v
 ~~~
 
+The `run` extra installs the private Run API below. To use both runtimes in one environment,
+install `".[run,investigation]"`. CI installs both extras from a built wheel, checks migration
+resources for both runtimes, and runs the V0 tests against a separate PostgreSQL service.
+The Docker image installs both extras and keeps the registration CLI as its default entry point.
+
 With the local model settings above, run `python -B -m tests_integration.smoke_local_planner`
 to check the model adapter on paired synthetic observations. This check runs separately
 from the PostgreSQL integration tests.

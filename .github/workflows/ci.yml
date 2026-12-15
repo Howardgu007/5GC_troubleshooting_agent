@@ -62,7 +62,55 @@ jobs:
       - name: Test Run admission, worker recovery, evidence and report review
         env:
           AGENT_RUN_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_run_test
-        run: python -B -m unittest discover -s tests_integration -v
+        run: python -B -m unittest discover -s tests_integration -p 'test_run_*.py' -v
+
+  investigation-wheel:
+    name: Installed wheel and V0 investigation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: agent_investigation_test
+          POSTGRES_USER: ci_admin
+          POSTGRES_PASSWORD: ci_postgres
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U ci_admin -d agent_investigation_test"
+          --health-interval 5s --health-timeout 3s --health-retries 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: Build and install the wheel with both Run extras
+        run: |
+          python -m pip wheel --no-deps --wheel-dir "$RUNNER_TEMP/agent-wheel" .
+          wheel=$(find "$RUNNER_TEMP/agent-wheel" -maxdepth 1 -name 'free5gc_troubleshooting_agent-*.whl' -print -quit)
+          python -m pip install "${wheel}[run,investigation]" httpx
+      - name: Verify installed resources and run V0 PostgreSQL tests
+        working-directory: ${{ runner.temp }}
+        env:
+          AMF_INVESTIGATION_TEST_DSN: postgresql://ci_admin:ci_postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/agent_investigation_test
+        run: |
+          python -B - <<'PY'
+          from importlib.metadata import metadata
+          from importlib.resources import files
+
+          extras = set(metadata("free5gc-troubleshooting-agent").get_all("Provides-Extra") or [])
+          assert {"run", "investigation"} <= extras, extras
+          for package, expected in {
+              "free5gc_agent.run_service": "001_intake.sql",
+              "free5gc_agent.investigation": "001_runtime.sql",
+          }.items():
+              resource = files(package).joinpath("migrations", expected)
+              assert resource.is_file(), resource
+          PY
+          python -B -m unittest discover -s "$GITHUB_WORKSPACE/tests_integration" -p test_v0_investigation.py -v
 
   b7-acceptance:
     name: B7 official-source Run path (native and container)
@@ -171,7 +219,7 @@ jobs:
 
   test-image:
     name: Agent container smoke
-    needs: [regression, postgres-intake]
+    needs: [regression, postgres-intake, investigation-wheel]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -182,6 +230,13 @@ jobs:
           persist-credentials: false
       - name: Build the tested commit
         run: docker build --label "org.opencontainers.image.revision=$GITHUB_SHA" -t "$IMAGE" .
+      - name: Verify migration resources are installed in the image
+        run: |
+          docker run --rm --network none --entrypoint python "$IMAGE" -I -c '
+          from importlib.resources import files
+          assert files("free5gc_agent.run_service").joinpath("migrations", "001_intake.sql").is_file()
+          assert files("free5gc_agent.investigation").joinpath("migrations", "001_runtime.sql").is_file()
+          '
       - name: Replay the bundled synthetic case
         run: bash deploy/smoke.sh "$IMAGE"
       - name: Package the tested image

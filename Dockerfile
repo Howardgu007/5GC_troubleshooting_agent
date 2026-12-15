@@ -8,7 +8,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml ./
 COPY free5gc_agent/ ./free5gc_agent/
-RUN python -m pip install --no-cache-dir '.[run]' httpx
+RUN python -m pip install --no-cache-dir '.[run,investigation]' httpx
 COPY examples/ ./examples/
 
 USER 10001:10001
