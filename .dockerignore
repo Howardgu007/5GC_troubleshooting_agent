@@ -6,6 +6,10 @@
 !free5gc_agent/run_service/*.py
 !free5gc_agent/run_service/migrations/
 !free5gc_agent/run_service/migrations/*.sql
+!free5gc_agent/investigation/
+!free5gc_agent/investigation/*.py
+!free5gc_agent/investigation/migrations/
+!free5gc_agent/investigation/migrations/*.sql
 !examples/
 !examples/amf-registration-case.json
 !examples/amf-registration-auth-failure.log
