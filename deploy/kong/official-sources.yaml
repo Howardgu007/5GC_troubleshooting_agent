@@ -1,0 +1,31 @@
+# Acceptance overlay. No source or Git ports are published.
+services:
+  worker:
+    networks: [sources]
+    environment:
+      AGENT_RUN_MCP_URL: http://spec:8765/mcp
+      AGENT_RUN_FREE5GC_REPO: /sources/free5gc.git
+      AGENT_RUN_AMF_REPO: /sources/amf.git
+      GIT_CONFIG_COUNT: "2"
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: /sources/free5gc.git
+      GIT_CONFIG_KEY_1: safe.directory
+      GIT_CONFIG_VALUE_1: /sources/amf.git
+    volumes:
+      - "${AGENT_RUN_B7_FREE5GC_REPO:?Set AGENT_RUN_B7_FREE5GC_REPO}:/sources/free5gc.git:ro"
+      - "${AGENT_RUN_B7_AMF_REPO:?Set AGENT_RUN_B7_AMF_REPO}:/sources/amf.git:ro"
+  spec:
+    image: ${AGENT_IMAGE:-5gca-kong-agent:local}
+    entrypoint: [python, -m, uvicorn]
+    command: [smoke_fixture:spec_app, --app-dir, /run-test, --factory, --host, "0.0.0.0", --port, "8765", --no-access-log]
+    environment:
+      PYTHONPATH: /spec-service/5GC_Agent_3GPP_SpecSync_v0.1
+    networks: [sources]
+    volumes:
+      - "./smoke_fixture.py:/run-test/smoke_fixture.py:ro"
+      - "${KONG_B7_SPEC_CHECKOUT:?Set KONG_B7_SPEC_CHECKOUT}:/spec-service:ro"
+      - "${KONG_B7_SPEC_CATALOG:?Set KONG_B7_SPEC_CATALOG}:/catalog:ro"
+
+networks:
+  sources:
+    internal: true

@@ -1,0 +1,39 @@
+# Acceptance overlay, with the issuer reachable only on the test issuer network.
+services:
+  run-api:
+    environment:
+      AGENT_RUN_TOKEN_KEY_ID: ""
+      AGENT_RUN_TOKEN_PUBLIC_KEY: ""
+      AGENT_RUN_TOKEN_JWKS_URL: https://jwks:8766/keys
+      AGENT_RUN_TOKEN_JWKS_CA_FILE: /run/issuer/ca.pem
+    volumes:
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/ca.pem:/run/issuer/ca.pem:ro"
+    networks: [issuer]
+
+  jwks:
+    image: ${AGENT_IMAGE:-5gca-kong-agent:local}
+    entrypoint: [python, -m, uvicorn]
+    command:
+      - smoke_fixture:jwks_app
+      - --app-dir
+      - /run-test
+      - --factory
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8766"
+      - --no-access-log
+      - --ssl-certfile
+      - /run/issuer/jwks.pem
+      - --ssl-keyfile
+      - /run/issuer/jwks.key
+    volumes:
+      - "./smoke_fixture.py:/run-test/smoke_fixture.py:ro"
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/jwks.pem:/run/issuer/jwks.pem:ro"
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/jwks.key:/run/issuer/jwks.key:ro"
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/token-public.pem:/run/issuer/token-public.pem:ro"
+    networks: [issuer]
+
+networks:
+  issuer:
+    internal: true

@@ -24,4 +24,4 @@ investigation = [
 include = ["free5gc_agent*"]
 
 [tool.setuptools.package-data]
-"free5gc_agent.investigation" = ["migrations/*.sql"]
+"free5gc_agent.run_service" = ["migrations/*.sql"]

@@ -1,0 +1,55 @@
+_format_version: "3.0"
+_transform: true
+
+services:
+  - name: run-api
+    url: http://run-api:8080
+    connect_timeout: 2000
+    read_timeout: 10000
+    write_timeout: 10000
+    retries: 0
+    routes:
+      - name: run-submit
+        hosts: [run.localhost]
+        protocols: [https]
+        methods: [POST]
+        paths: ['~/v1/runs\z']
+        strip_path: false
+        path_handling: v0
+        plugins:
+          - name: rate-limiting
+            config:
+              minute: 12
+              limit_by: ip
+              policy: local
+              fault_tolerant: false
+      - name: run-read
+        hosts: [run.localhost]
+        protocols: [https]
+        methods: [GET]
+        paths:
+          - '~/v1/runs/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?:/evidence(?:/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})?|/reports(?:/[0-9]+)?)?\z'
+        strip_path: false
+        path_handling: v0
+        plugins:
+          - name: rate-limiting
+            config:
+              minute: 120
+              limit_by: ip
+              policy: local
+              fault_tolerant: false
+      - name: run-withdraw
+        hosts: [run.localhost]
+        protocols: [https]
+        methods: [POST]
+        paths:
+          - '~/v1/runs/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/evidence/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/withdraw\z'
+        strip_path: false
+        path_handling: v0
+        plugins:
+          - name: rate-limiting
+            config:
+              minute: 6
+              limit_by: ip
+              policy: local
+              fault_tolerant: false

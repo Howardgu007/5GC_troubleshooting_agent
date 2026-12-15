@@ -219,10 +219,11 @@ def diagnose(root: Path, log: Path, ollama_port: int, milvus_port: int, *, lexic
         "mode": "lexical" if lexical_only else "hybrid",
         "log": str(log),
         "observations": [asdict(observation) for observation in observations],
-        "assessment": asdict(assessment),
+        "assessment": assessment.to_payload(),
         "evidence_gap": {"root_cause": "undetermined",
-                         "detail": "The parsed AMF events do not establish the NAS 5GMM cause or the root cause.",
-                         "next_evidence": "NAS AUTHENTICATION FAILURE cause and correlated AUSF/UDM logs."},
+                         "detail": "Root-cause analysis requires correlated evidence from the authentication attempt.",
+                         "next_evidence": (assessment.next_evidence()
+                                           or "Correlated AUSF/UDM logs for the registration attempt.")},
         "branches": branches,
     }
 

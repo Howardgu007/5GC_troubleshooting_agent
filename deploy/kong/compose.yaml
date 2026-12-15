@@ -1,0 +1,108 @@
+x-agent: &agent
+  image: ${AGENT_IMAGE:-5gca-kong-agent:local}
+
+services:
+  kong:
+    image: kong:3.9.5@sha256:68befe568d7fa6b97106cce18c619659529a065c6ae9d7717b77e906bf216e9e
+    environment:
+      KONG_DATABASE: "off"
+      KONG_DECLARATIVE_CONFIG: /run/kong-config/kong.yaml
+      KONG_ROUTER_FLAVOR: traditional_compatible
+      KONG_PROXY_LISTEN: "0.0.0.0:8443 ssl"
+      KONG_ADMIN_LISTEN: "off"
+      KONG_ADMIN_GUI_LISTEN: "off"
+      KONG_STATUS_LISTEN: "127.0.0.1:8100"
+      KONG_SSL_CERT: /run/kong-tls/gateway.pem
+      KONG_SSL_CERT_KEY: /run/kong-tls/gateway.key
+      KONG_SSL_CIPHER_SUITE: intermediate
+      KONG_NGINX_HTTP_CLIENT_MAX_BODY_SIZE: 16k
+      KONG_HEADERS: X-Kong-Request-Id
+      KONG_PROXY_ACCESS_LOG: /dev/stdout run_api_access
+      KONG_PROXY_ERROR_LOG: /dev/stderr
+      # Nginx error lines below crit may include the entire request URI.
+      KONG_LOG_LEVEL: crit
+      KONG_NGINX_HTTP_LOG_FORMAT: >-
+        run_api_access 'gateway_id=$$sent_http_x_kong_request_id
+        app_id=$$upstream_http_x_request_id method=$$request_method status=$$status
+        upstream_status=$$upstream_status elapsed=$$request_time'
+    volumes:
+      - "${KONG_GATEWAY_CONFIG:-./kong.yaml}:/run/kong-config/kong.yaml:ro"
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/gateway.pem:/run/kong-tls/gateway.pem:ro"
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/gateway.key:/run/kong-tls/gateway.key:ro"
+    ports:
+      - "127.0.0.1:${KONG_HOST_PORT-8443}:8443"
+    networks: [edge, api]
+    healthcheck:
+      test: [CMD, kong, health]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  run-api:
+    <<: *agent
+    entrypoint: [python, -m, uvicorn]
+    command: [free5gc_agent.run_service.api:protected_from_environment, --factory, --host, "0.0.0.0", --port, "8080", --no-access-log, --no-proxy-headers]
+    environment:
+      AGENT_RUN_DSN: ${AGENT_RUN_DSN:?Set AGENT_RUN_DSN}
+      AGENT_RUN_REVIEWER_DSN: ${AGENT_RUN_REVIEWER_DSN:-}
+      AGENT_RUN_TOKEN_ISSUER: ${AGENT_RUN_TOKEN_ISSUER:?Set AGENT_RUN_TOKEN_ISSUER}
+      AGENT_RUN_TOKEN_AUDIENCE: ${AGENT_RUN_TOKEN_AUDIENCE:?Set AGENT_RUN_TOKEN_AUDIENCE}
+      AGENT_RUN_TOKEN_KEY_ID: ${AGENT_RUN_TOKEN_KEY_ID:?Set AGENT_RUN_TOKEN_KEY_ID}
+      AGENT_RUN_TOKEN_PUBLIC_KEY: /run/agent/token-public.pem
+      AGENT_RUN_QUEUE_LIMIT: ${AGENT_RUN_QUEUE_LIMIT:-100}
+    volumes:
+      - "${KONG_TLS_DIR:?Set KONG_TLS_DIR}/token-public.pem:/run/agent/token-public.pem:ro"
+    networks: [api, data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *agent
+    profiles: [worker]
+    entrypoint: [python, -m, free5gc_agent.run_service.worker]
+    environment:
+      AGENT_RUN_WORKER_DSN: ${AGENT_RUN_WORKER_DSN:?Set AGENT_RUN_WORKER_DSN}
+      AGENT_RUN_TENANT_ID: ${AGENT_RUN_TENANT_ID:?Set AGENT_RUN_TENANT_ID}
+      AGENT_RUN_HISTORY_CASES: /app/examples/public-fault-cases.jsonl
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  admin:
+    <<: *agent
+    profiles: [tools]
+    entrypoint: [python]
+    command: [-m, free5gc_agent.run_service.admin, --help]
+    environment:
+      AGENT_RUN_ADMIN_DSN: ${AGENT_RUN_ADMIN_DSN:?Set AGENT_RUN_ADMIN_DSN}
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_DB: agent_runs
+      POSTGRES_USER: agent_admin
+      POSTGRES_PASSWORD: ${AGENT_RUN_ADMIN_PASSWORD:?Set AGENT_RUN_ADMIN_PASSWORD}
+    networks: [data]
+    volumes:
+      - run-data:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, "127.0.0.1", -U, agent_admin, -d, agent_runs]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+networks:
+  edge:
+  api:
+    internal: true
+  data:
+    internal: true
+
+volumes:
+  run-data:
