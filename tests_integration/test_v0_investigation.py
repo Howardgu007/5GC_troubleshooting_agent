@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from psycopg import connect
 
 from free5gc_agent.investigation.api import MAX_BODY, create_app
-from free5gc_agent.investigation.contracts import Actor, CaseInput, RunInput, ToolResult
+from free5gc_agent.investigation.contracts import Actor, CaseInput, RunInput, Search, ToolResult
 from free5gc_agent.investigation.planner import Completion
 from free5gc_agent.investigation.store import Limits, RunStore
 from free5gc_agent.investigation.tools import TOOL_VERSION, SealedMaterialTool
@@ -65,6 +65,29 @@ class RepeatingPlanner(ScriptedPlanner):
         return super().propose({**context, "observations": []}, timeout=timeout, output_tokens=output_tokens)
 
 
+class PlannedSearches:
+    binding = ScriptedPlanner.binding
+
+    def __init__(self, queries, *, cite_after_first=False):
+        self.queries = iter(queries)
+        self.cite_after_first = cite_after_first
+
+    def propose(self, context, *, timeout, output_tokens):
+        search = next(self.queries, None)
+        action = {"kind": "finish", "objective": "case", "reason": "summarize the evidence"}
+        if search is not None:
+            domain, term = search
+            action.update(kind="search", search={"domain": domain, "term": term})
+        hypotheses = []
+        if self.cite_after_first and context["observations"]:
+            evidence = context["observations"][0]["evidence"][0]
+            hypotheses = [{
+                "key": "cause", "objective": "case", "explanation": "The peer may have failed.",
+                "supports": [evidence["id"]],
+            }]
+        return Completion(json.dumps({"action": action, "hypotheses": hypotheses}), 80, 45)
+
+
 def fixture(description="Connection stalled after a signaling event", label=None):
     return {
         "description": description,
@@ -77,6 +100,32 @@ def fixture(description="Connection stalled after a signaling event", label=None
              "text": "handler checks whether the event is complete"},
         ],
     }
+
+
+class SearchTests(unittest.TestCase):
+    def test_narrative_fallback_preserves_exact_match_domain_and_identifiers(self):
+        case = fixture()
+        case["materials"] = [
+            {"material_id": key, "domain": domain, "locator": key, "text": text}
+            for key, domain, text in (
+                ("log-a", "log", "The configuration update for CT-17 was rejected."),
+                ("log-b", "log", "Configuration update rejected for CT-18."),
+                ("log-c", "log", "Configuration update accepted."),
+                ("source-a", "source", "AMF configuration update was rejected."),
+            )
+        ]
+        snapshot = CaseInput.model_validate(case)
+        tool = SealedMaterialTool()
+        for term, expected in (
+            ("configuration update rejected", ["log-b"]),
+            ("the configuration was rejected", ["log-a", "log-b"]),
+            ("CT-17", ["log-a"]),
+            ("CT-19", []),
+            ("configuration rejected 17", []),
+        ):
+            with self.subTest(term=term):
+                result = tool.search(snapshot, Search(domain="log", term=term), timeout=1)
+                self.assertEqual(result.material_ids, expected)
 
 
 @unittest.skipUnless(TEST_DSN, "set AMF_INVESTIGATION_TEST_DSN to a disposable database")
@@ -206,6 +255,66 @@ class RuntimeTests(unittest.TestCase):
         }, "repeated-source-supplement").json()
         self.submit({**revision, "prior_run_id": run_id}, "repeated-source-successor")
         self.drain(ScriptedPlanner())
+
+    def test_duplicate_material_reuses_evidence_and_parks_with_a_clarification(self):
+        run_id = self.submit(self.seed(), "duplicate-material")
+        self.drain(PlannedSearches([("log", "associated"), ("log", "signaling"), ("log", "event")]))
+        replay = self.read(run_id)
+        observations = replay["run"]["state"]["observations"]
+        first, second = observations
+        self.assertEqual(first["new_evidence_ids"], [first["evidence"][0]["id"]])
+        self.assertEqual(second["evidence"], first["evidence"])
+        self.assertEqual(second["new_evidence_ids"], [])
+        self.assertEqual(replay["run"]["status"], "awaiting_input")
+        self.assertEqual(replay["run"]["stop_reason"], "no_new_evidence")
+        self.assertEqual(replay["events"][-1]["record"]["rejected_action"], "no_new_evidence")
+        self.assertEqual(len(replay["report"]["content"]["objectives"]["case"]["evidence"]), 1)
+        self.assertEqual(sum(row["kind"] == "search" for row in replay["attempts"]), 2)
+
+    def test_source_only_claim_requests_log_and_supplement_replaces_run(self):
+        original = fixture()
+        original["materials"] = [original["materials"][1]]
+        seeded = self.seed(original)
+        run_id = self.submit(seeded, "source-only")
+        self.drain(PlannedSearches([("source", "handler")], cite_after_first=True))
+        replay = self.read(run_id)
+        self.assertEqual(replay["run"]["status"], "awaiting_input")
+        self.assertEqual(replay["run"]["stop_reason"], "incident_log_needed")
+        self.assertIn("attempt identifier", replay["run"]["state"]["clarification"]["question"])
+        self.assertIn("cause", replay["run"]["state"]["hypotheses"])
+        report = replay["report"]["content"]["objectives"]["case"]
+        self.assertEqual(report["diagnosis"], "undetermined")
+        self.assertEqual(report["claims"], [])
+        self.assertIn({"hypothesis_id": "cause", "reason": "missing_incident_log"}, report["gaps"])
+
+        revision_url = f"/v1/investigation-cases/{seeded['case_id']}/revisions"
+        revision = self.post(revision_url, {
+            "expected_parent_revision": seeded["revision_id"],
+            "snapshot": {**fixture(), "source_revision": "with-incident-log"},
+        }, "supply-incident-log")
+        self.assertEqual(revision.status_code, 201, revision.text)
+        successor_body = {**revision.json(), "prior_run_id": run_id}
+        successor = self.submit(successor_body, "from-source-only")
+        self.assertEqual(self.post("/v1/investigations", successor_body, "from-source-only").json(),
+                         {"run_id": successor})
+        self.drain(ScriptedPlanner())
+        followup = self.read(successor)
+        self.assertEqual(followup["run"]["revision_id"], revision.json()["revision_id"])
+        self.assertEqual(followup["run"]["prior_run_id"], run_id)
+        self.assertEqual(self.read(run_id, "")["stop_reason"], "superseded_input")
+        self.assertEqual(followup["report"]["content"]["objectives"]["g1"]["diagnosis"], "candidate")
+
+    def test_search_budget_parks_without_creating_an_extra_attempt(self):
+        limits = Limits(max_searches=1)
+        self.store = RunStore(TEST_DSN, limits)
+        self.client = TestClient(create_app(self.store, {TOKEN: self.actor}, ScriptedPlanner.binding))
+        run_id = self.submit(self.seed(), "search-budget")
+        self.drain(PlannedSearches([("source", "handler"), ("log", "associated")]))
+        replay = self.read(run_id)
+        self.assertEqual(replay["run"]["status"], "awaiting_input")
+        self.assertEqual(replay["run"]["stop_reason"], "search_budget")
+        self.assertIn("authorized log or trace", replay["run"]["state"]["clarification"]["question"])
+        self.assertEqual([row["kind"] for row in replay["attempts"]], ["plan", "search", "plan"])
 
     def test_dispatched_unknown_blocks_redispatch_and_late_result(self):
         run_id = self.submit(self.seed(), "interrupted")

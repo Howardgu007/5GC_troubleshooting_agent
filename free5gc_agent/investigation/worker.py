@@ -60,6 +60,15 @@ def _apply_plan(state: dict, plan: Plan) -> None:
         hypotheses[hypothesis.key] = hypothesis.model_dump()
 
 
+def _request_material(state: dict, objective: str, domain: str, reason: str) -> None:
+    questions = {
+        "log": "Provide an authorized log or trace for this incident, including the attempt identifier and time window.",
+        "source": "Provide a relevant source excerpt for this objective, with its commit and path.",
+        "history": "Provide an applicable historical case for this objective, with its source and software version.",
+    }
+    state["clarification"] = {"objective": objective, "reason": reason, "question": questions[domain]}
+
+
 class Worker:
     def __init__(self, store: RunStore, planner: Planner, tools: SealedMaterialTool | None = None):
         self.store, self.planner = store, planner
@@ -123,26 +132,37 @@ class Worker:
         action = plan.action
         record = {"plan": plan.model_dump(), "based_on": [item["id"] for item in job.state["observations"]]}
         next_kind, payload, reason, status = None, None, None, "completed"
+        observations = [row for row in state["observations"] if row["objective"] == action.objective]
+        has_incident_log = any(item["domain"] == "log" for row in observations for item in row["evidence"])
         if action.kind == "search":
-            payload = {"objective": action.objective, "query": action.search.model_dump()}
-            if action.search.domain in context["sources_needing_input"].get(action.objective, []):
+            domain = action.search.domain
+            query = action.search.model_dump()
+            previous = observations[-1] if observations else None
+            if domain in context["sources_needing_input"].get(action.objective, []):
                 reason = "source_needs_input"
+            elif any(row["query"] == query for row in observations):
+                reason = "repeated_search"
+            elif (previous and previous["query"]["domain"] == domain and previous["status"] == "found"
+                  and previous.get("new_evidence_ids") == []):
+                reason = "no_new_evidence"
+            elif len(state["observations"]) >= limits["max_searches"]:
+                reason = "search_budget"
+            if reason:
+                requested_domain = domain if has_incident_log or reason == "source_needs_input" else "log"
+                _request_material(state, action.objective, requested_domain, reason)
                 status = "awaiting_input"
-                state["clarification"] = {
-                    "objective": action.objective, "reason": reason,
-                    "question": f"Provide authorized {action.search.domain} material for this objective.",
-                }
                 record["rejected_action"] = reason
-            elif any(item["objective"] == action.objective and item["query"] == payload["query"]
-                     for item in state["observations"]):
-                status, reason = "stopped", "repeated_search"
             else:
                 next_kind = "search"
+                payload = {"objective": action.objective, "query": query}
         elif action.kind == "request_input":
             state["clarification"] = {
                 "objective": action.objective, "question": action.question, "reason": action.reason,
             }
             status, reason = "awaiting_input", "needs_input"
+        elif not has_incident_log:
+            status, reason = "awaiting_input", "incident_log_needed"
+            _request_material(state, action.objective, "log", reason)
         self.store.complete(job, state=state, record=record, elapsed_ms=self._elapsed(start),
                             tokens=tokens, next_kind=next_kind, payload=payload, status=status, reason=reason)
 
@@ -156,6 +176,17 @@ class Worker:
             result = ToolResult(status="invalid_result")
         observed = observation(job.snapshot, request, result, job.operation, job.payload["objective"])
         state = deepcopy(job.state)
+        prior_evidence = {}
+        for row in state["observations"]:
+            if row["objective"] == observed["objective"]:
+                for item in row["evidence"]:
+                    prior_evidence.setdefault(item["material_id"], item)
+        observed["new_evidence_ids"] = [
+            item["id"] for item in observed["evidence"] if item["material_id"] not in prior_evidence
+        ]
+        observed["evidence"] = [
+            prior_evidence.get(item["material_id"], item) for item in observed["evidence"]
+        ]
         state["observations"].append(observed)
         self.store.complete(job, state=state, record=observed, elapsed_ms=self._elapsed(start),
                             tokens=(0, 0), next_kind="plan")

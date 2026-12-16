@@ -48,9 +48,11 @@ The planner receives the case description, available material domains and
 recorded observations. It can update objectives and evidence-linked hypotheses
 and propose one of three actions. It can `search`, `request_input` or `finish`. The Worker validates
 the structured plan, objective and evidence references, and applies the run's
-step, time and token limits. Its read-only search uses case-insensitive
-substring matching in the selected domain. The next plan sees the recorded
-observation and can choose a different action. Registration examples exercise
+step, time and token limits. Its read-only search tries a case-insensitive
+substring in the selected domain, then matches narrative keywords within one
+material when the literal phrase has no hit. Queries containing digits keep
+literal matching. The next plan sees the recorded observation and can choose
+a different action. Registration examples exercise
 individual capabilities. The V0 action contract applies across procedures.
 
 ```mermaid
@@ -92,7 +94,12 @@ the mapped tenant and owner. A run pins the case revision, planner binding,
 tool version and limits. PostgreSQL holds the queue and replay state. An
 unknown model outcome stops the run and retains its usage reservation.
 Reconciliation of those reservations remains open. Reports carry
-`candidate`, `undetermined` or `needs_human_review` per objective.
+`candidate`, `undetermined` or `needs_human_review` per objective. An incident
+candidate needs a citation to a log from that objective. Source and historical
+evidence can guide further investigation. Repeated hits reuse the evidence ID
+within the objective and show an empty `new_evidence_ids` list. A repeated
+query, exhausted search budget, or further search in a domain with no new
+evidence can park the run with a request for additional case material.
 Approved-spec MCP, Jira intake, automatic root-cause confirmation and
 diagnostic accuracy evaluation remain outside the V0 implementation.
 

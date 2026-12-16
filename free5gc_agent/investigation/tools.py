@@ -1,10 +1,13 @@
 """Read-only search over the materials sealed into the current case revision."""
 
+import re
 from hashlib import sha256
 
 from .contracts import CaseInput, Search, ToolResult
 
-TOOL_VERSION = "sealed-material-search/v1"
+TOOL_VERSION = "sealed-material-search/v2"
+QUERY_WORDS = re.compile(r"[^\W_]+")
+COMMON_WORDS = {"a", "an", "and", "for", "in", "of", "on", "the", "to", "was", "with"}
 
 
 def sources_needing_input(observations: list[dict]) -> dict[str, list[str]]:
@@ -26,6 +29,13 @@ class SealedMaterialTool:
             return ToolResult(status="needs_input")
         term = request.term.casefold()
         matches = [item.material_id for item in materials if term in item.text.casefold()]
+        if not matches and not any(char.isdigit() for char in term):
+            words = set(QUERY_WORDS.findall(term)) - COMMON_WORDS
+            if len(words) >= 2:
+                matches = [
+                    item.material_id for item in materials
+                    if words.issubset(QUERY_WORDS.findall(item.text.casefold()))
+                ]
         return ToolResult(status="found", material_ids=matches[:request.limit]) if matches else (
             ToolResult(status="no_match")
         )
